@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bridge_core as core  # noqa: E402
 from test_bridge import BOT, MEMBER, ev, fast, make, settle  # noqa: E402,F401
-from test_schedules import add_schedule, at, finish_runs  # noqa: E402
+from test_schedules import add_schedule, at, finish_runs, make as schedule_bridge  # noqa: E402
 
 ANA = {"id": "UANA", "name": "Ana Kovač"}
 
@@ -95,36 +95,51 @@ def test_narrowing_someone_moves_their_thread_to_a_new_limited_chat(tmp_path):
   assert not any(p.endswith("/chat-1/messages") for _, p, _ in api.mobius)
 
 
-def test_a_schedule_runs_at_its_creators_current_level(tmp_path):
-  api, b = make(tmp_path)
-  api.access = {"allowed": [{**ANA, "level": "limited"}], "blocked": []}
-  add_schedule(b)
-
+def run_once(api, b):
   async def flow():
     await b.tick_schedules(now=at("2026-11-30T09:00:10"))
     await asyncio.sleep(0.02)
-    api.answer("chat-1", "News.")
+    if "chat-1" in api.chats:
+      api.answer("chat-1", "News.")
     await finish_runs(b)
-
   asyncio.run(flow())
+
+
+def test_a_schedule_runs_web_only_even_for_a_full_creator(tmp_path):
+  api, b = make(tmp_path)
+  api.access = {"allowed": [{**ANA, "level": "full"}], "blocked": []}
+  add_schedule(b)
+  run_once(api, b)
   [start] = starts(api)
-  assert start["agent_access"] == core.LIMITED_ACCESS
+  assert start["agent_access"] == core.SCHEDULE_ACCESS
+  assert any(p.get("channel") == "CDEV" for p in api.posts())
 
 
-def test_a_schedule_whose_creator_was_removed_runs_limited(tmp_path):
+def test_only_the_owner_gives_a_schedule_full_access(tmp_path):
+  api, b = schedule_bridge(tmp_path)
+  api.access = {"allowed": [{**ANA, "level": "limited"}], "blocked": []}
+  item = add_schedule(b)
+  api.owner_choices = {"full": [item["id"]]}
+  run_once(api, b)
+  [start] = starts(api)
+  assert "agent_access" not in start
+
+
+def test_a_schedule_whose_creator_was_blocked_waits_and_the_owner_hears_once(tmp_path):
   api, b = make(tmp_path)
   api.access = {"allowed": [], "blocked": [ANA]}
-  add_schedule(b)
+  item = add_schedule(b)
+  run_once(api, b)
+  assert starts(api) == [] and api.posts() == []
+  last = b.schedule_run(item["id"])["last"]
+  assert last["outcome"] == "waiting" and "no longer has access" in last["detail"]
+  assert len([p for p in api.pushes() if "didn't post" in p["title"]]) == 1
 
-  async def flow():
-    await b.tick_schedules(now=at("2026-11-30T09:00:10"))
-    await asyncio.sleep(0.02)
-    for task in b.schedule_tasks.values():
-      task.cancel()
-
-  asyncio.run(flow())
-  [start] = starts(api)
-  assert start["agent_access"] == core.LIMITED_ACCESS
+  async def next_day():
+    await b.tick_schedules(now=at("2026-12-01T09:00:10"))
+    await finish_runs(b)
+  asyncio.run(next_day())
+  assert len([p for p in api.pushes() if "didn't post" in p["title"]]) == 1   # told once
 
 
 def test_a_limited_chat_gets_no_turn_unless_moebius_confirms_the_limit(tmp_path):
@@ -141,6 +156,33 @@ def test_a_limited_chat_gets_no_turn_unless_moebius_confirms_the_limit(tmp_path)
   [post] = api.posts()
   assert "can't enforce that yet" in post["blocks"][0]["text"]
   assert "slack:T1:CDEV:9.0:limited" not in b.state.threads
+
+
+def test_a_moebius_that_cannot_confine_is_remembered_and_its_empty_chat_hidden(tmp_path):
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+  api.old_moebius = True
+  api.access = {"allowed": [{**ANA, "level": "limited"}], "blocked": []}
+  patched = []
+  json_call = api.json
+
+  def record_patch(method, path, body=None):
+    if method == "PATCH":
+      patched.append((path, body))
+      return {}
+    return json_call(method, path, body)
+
+  api.json = record_patch
+
+  async def flow():
+    await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> hi", ts="9.0", channel="CDEV"))
+    await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> again", ts="9.1", channel="CDEV"))
+
+  asyncio.run(flow())
+  created = [p for _, p, _ in api.mobius if p == "/api/app-chats"]
+  assert len(created) == 1                       # the second request made no empty chat
+  assert patched and patched[0][1] == {"owner_visible": False}
+  assert len(api.posts()) == 2 and all("can't enforce" in p["blocks"][0]["text"] for p in api.posts())
 
 
 def test_a_limited_chat_is_created_and_confirmed_before_its_turn(tmp_path):

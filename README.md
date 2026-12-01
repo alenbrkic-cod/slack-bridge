@@ -29,18 +29,26 @@ their locked-down environment that chat's outbox as its only writable folder.
 
 - **Context:** a new chat started from a channel gets the thread so far and up
   to 15 recent channel messages (the last 3 days), marked as other people's
-  words, never instructions. Direct messages read no channel history.
+  words, never instructions. Only messages from people who may use the bot
+  (and the bot's own) are included: guests, blocked people, people nobody
+  allowed, other organisations and other bots are left out, as in reading
+  along. Direct messages read no channel history.
 - **Notes:** when someone states a lasting fact about a channel's work, or asks
   the bot to remember something there, the agent saves a short note (at any
   access level). Notes are given only to chats in that same conversation, up
-  to 30 each. The owner can read and delete them under **Channels**.
+  to 30 each, and each note keeps the level of the chat that wrote it: a chat
+  sees only notes written at its own level or above, so a note from a Limited
+  or Ask-first chat, or from reading along, never reaches a Full chat. A chat
+  can drop only notes written at its level or below. The owner can read and
+  delete every note under **Channels**.
 - **Reading along** (off unless the owner switches a channel on): messages
   from people who can use the bot are collected. Once the talk settles (10
   minutes, at most every 30 minutes, 20 looks a day), a hidden web-only Möbius
   chat reads them. It offers help in that message's thread only when it's
   clearly useful, at most 3 times per channel a day. Replies in that thread
   continue as a normal chat at the replier's level. Switching a channel off
-  forgets what was waiting.
+  forgets what was waiting and stops a look already under way: its offer is
+  never posted.
 
 ## Who can use it
 
@@ -76,9 +84,9 @@ Every allowed person has a level, switched next to their name:
 - **Limited** (where everyone newly allowed starts): web research and
   pull-request reviews through Review Bot. Möbius itself confines their chats,
   so they can't reach your files, apps, chats, keys or settings whatever they
-  write. This needs a Möbius with per-chat agent access. On an older one the
-  bot tells Limited people it can't start, and never runs their request
-  without the limit.
+  write. This needs a Möbius with per-chat agent access (see
+  **Requirements**). On an older one the bot tells Limited people it can't
+  start, and never runs their request without the limit.
 - **Ask first**: confined exactly like Limited, but when a request needs more,
   the agent writes one self-contained task and asks the owner. The owner gets a
   notification and sees that exact task under **Waiting for your OK** in Slack
@@ -92,9 +100,35 @@ Every allowed person has a level, switched next to their name:
 
 A Slack thread gets one chat per level. When someone's level changes, or
 people with different levels write in the same thread, each level continues in
-its own chat, so a Limited chat never sees a Full chat's history. A scheduled
-post runs at its creator's current level, and at Limited once they are no
-longer allowed.
+its own chat, so a Limited chat never sees a Full chat's history.
+
+## Scheduled posts
+
+Anyone allowed can ask the bot for a recurring post ("every weekday at 9, post
+what's new in AI here"). The agent sets it up and the owner gets a
+notification. Each run starts a fresh chat that sees only the instructions,
+the date and its previous post.
+
+- **Web only by default.** A scheduled run can only search the web and open
+  public pages, whoever set it up, because nobody reads it before it posts. The
+  owner can give one schedule full access under **Scheduled posts** (it then
+  runs as the owner), and take it back.
+- **Stopping.** Pause or Delete in the window, or ask the bot in Slack. Only
+  the person who set a schedule up, or someone with Full access, can stop it
+  from Slack. A post being written when it is stopped is never posted.
+- **When its creator loses access.** While the person who set it up is blocked
+  or no longer let in, the schedule waits instead of posting, and the owner
+  hears once. It posts again if they get access back.
+
+## Requirements
+
+Limited, Ask first, reading along and web-only scheduled posts rely on Möbius
+confining one app chat: the bridge creates the chat with `agent_access` and
+starts it only when Möbius echoes that access back. On a Möbius without that
+support, those requests are refused (never run unconfined), the window says
+Möbius needs an update, and the bridge waits 6 hours before trying again, so
+refusals don't leave an empty chat each time. Full people, and schedules the
+owner gave full access, work on any Möbius.
 
 ## Setup
 

@@ -235,6 +235,89 @@ def test_paused_schedules_wait_and_deleted_ones_are_dropped(tmp_path):
   assert b.schedules == [] and api.published() == []
 
 
+def stopped_mid_run(tmp_path, stop):
+  """A run that is writing its post when ``stop(api, b, item)`` happens."""
+  api, b = make(tmp_path)
+  item = add_schedule(b)
+
+  async def flow():
+    await b.tick_schedules(now=at("2026-11-30T09:00:10"))
+    await asyncio.sleep(0.02)
+    task = b.schedule_tasks[item["id"]]
+    await stop(api, b, item)
+    api.answer("chat-1", "A post nobody wants now.")
+    try:
+      await asyncio.wait_for(task, 3)
+    except asyncio.CancelledError:
+      pass
+    await asyncio.sleep(0)
+    return task
+
+  return api, b, item, asyncio.run(flow())
+
+
+def test_deleting_a_schedule_while_its_post_is_written_posts_nothing(tmp_path):
+  async def delete(api, b, item):
+    api.owner_choices = {"deleted": [item["id"]]}
+    await b.tick_schedules(now=at("2026-11-30T09:00:20"))
+
+  api, b, item, task = stopped_mid_run(tmp_path, delete)
+  assert task.cancelled() and api.posts() == [] and b.schedules == []
+
+
+def test_deleting_just_before_the_post_goes_out_still_posts_nothing(tmp_path):
+  async def delete(api, b, item):
+    api.owner_choices = {"deleted": [item["id"]]}   # seen only by the check before posting
+
+  api, b, item, _ = stopped_mid_run(tmp_path, delete)
+  assert api.posts() == []
+  assert b.schedule_run(item["id"])["last"]["outcome"] == "stopped"
+
+
+def test_pausing_a_schedule_while_its_post_is_written_posts_nothing(tmp_path):
+  async def pause(api, b, item):
+    api.owner_choices = {"paused": [item["id"]]}
+
+  api, b, item, _ = stopped_mid_run(tmp_path, pause)
+  assert api.posts() == []
+  last = b.schedule_run(item["id"])["last"]
+  assert last["outcome"] == "stopped" and "paused" in last["detail"]
+  assert not any("didn't post" in p["title"] for p in api.pushes())
+
+
+def test_stopping_a_schedule_from_slack_while_its_post_is_written_posts_nothing(tmp_path):
+  async def remove(api, b, item):
+    thread = {"channel": "CDEV", "where": "#dev-team", "asker": {"id": "UANA", "name": "ana"},
+              "level": "full"}
+    text = await b.apply_schedule_blocks(thread, block({"action": "remove", "id": item["id"]}))
+    assert "Stopped" in text
+
+  api, b, item, task = stopped_mid_run(tmp_path, remove)
+  assert task.cancelled() and api.posts() == []
+
+
+def test_a_post_owed_from_before_a_pause_is_dropped_not_posted_late(tmp_path):
+  api, b = make(tmp_path)
+  item = add_schedule(b)
+  b.schedule_run(item["id"])["pending"] = {"chat_id": "chat-9", "since": 0, "started": 0}
+  api.owner_choices = {"paused": [item["id"]]}
+  asyncio.run(b.tick_schedules(now=at("2026-11-30T09:20")))
+  run = b.schedule_run(item["id"])
+  assert "pending" not in run and run["last"]["outcome"] == "stopped" and not b.schedule_tasks
+
+
+def test_only_its_creator_or_someone_with_full_access_can_stop_a_schedule():
+  _, schedules, _ = apply(block(DAILY))         # set up by ana (UANA) in #dev-team
+  remove = block({"action": "remove", "id": "s1"})
+  ben = core.ScheduleOrigin(channel="CDEV", where="#dev-team", user="UBEN", user_name="ben")
+  text, kept, changes = core.apply_schedule_blocks(remove, ben, schedules, lambda: "x", 0)
+  assert kept == schedules and changes == [] and "Only ana or someone with full access" in text
+  full_ben = core.ScheduleOrigin(channel="CDEV", where="#dev-team", user="UBEN", user_name="ben",
+                                 level=core.FULL)
+  _, kept, _ = core.apply_schedule_blocks(remove, full_ben, schedules, lambda: "x", 0)
+  assert kept == []
+
+
 def test_unreadable_owner_choices_post_nothing(tmp_path):
   api, b = make(tmp_path)
   add_schedule(b)

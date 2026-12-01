@@ -114,11 +114,17 @@ def test_an_ask_first_request_waits_for_the_owner_and_runs_nothing_more(tmp_path
   assert len(starts(api)) == 1
 
 
+def only_id(b):
+  [aid] = b.state.data["approvals"]
+  return aid
+
+
 def test_an_approved_task_runs_once_with_full_access_and_answers_in_the_thread(tmp_path):
   decisions = {}
   api, b = bridge_with(tmp_path, decisions)
   ask(api, b)
-  decisions["a1"] = "approve"
+  aid = only_id(b)
+  decisions[aid] = "approve"
 
   async def flow():
     await b.settle_approvals()
@@ -128,17 +134,42 @@ def test_an_approved_task_runs_once_with_full_access_and_answers_in_the_thread(t
 
   asyncio.run(flow())
   first, approved = starts(api)
-  assert "agent_access" not in approved and approved["scope"] == "approved:a1"
+  assert "agent_access" not in approved and approved["scope"] == f"approved:{aid}"
   assert approved["content"].startswith("Approved task, asked by ana in #dev")
   assert "Do exactly that task and nothing more" in approved["system_prompt"]
   posts = thread_posts(api)
   assert any("approved it" in p for p in posts) and "Done: Ana is now a reviewer." in posts[-1]
-  assert b.state.data["approvals"]["a1"]["status"] == "approved"
+  assert b.state.data["approvals"][aid]["status"] == "approved"
+
+
+def test_a_new_request_never_inherits_an_old_decision_after_a_reset(tmp_path):
+  # The owner's answers outlive the job's own state; ids must never repeat.
+  api, b = bridge_with(tmp_path, {"a1": "approve", "a2": "approve"})
+  ask(api, b)
+  asyncio.run(b.settle_approvals())
+  assert len(starts(api)) == 1 and b.state.data["approvals"][only_id(b)]["status"] == "pending"
+
+
+def test_an_approved_task_that_cannot_start_says_so_in_the_thread(tmp_path):
+  decisions = {}
+  api, b = bridge_with(tmp_path, decisions)
+  ask(api, b)
+  decisions[only_id(b)] = "approve"
+
+  async def refuse(*_a, **_k):
+    raise RuntimeError("POST /api/app-chats/start -> 503")
+
+  b.start_chat = refuse
+  asyncio.run(b.settle_approvals())
+  assert "couldn't start the task" in thread_posts(api)[-1]
+  assert "503" in b.state.data["approvals"][only_id(b)]["problem"]
 
 
 def test_a_declined_or_expired_request_is_said_in_the_thread_and_never_runs(tmp_path):
-  api, b = bridge_with(tmp_path, {"a1": "decline"})
+  decisions = {}
+  api, b = bridge_with(tmp_path, decisions)
   ask(api, b)
+  decisions[only_id(b)] = "decline"
   asyncio.run(b.settle_approvals())
   assert len(starts(api)) == 1 and "didn't approve" in thread_posts(api)[-1]
 
@@ -147,4 +178,4 @@ def test_a_declined_or_expired_request_is_said_in_the_thread_and_never_runs(tmp_
   ask(api2, b2)
   asyncio.run(b2.settle_approvals(now=time.time() + core.APPROVAL_EXPIRE_SECONDS + 60))
   assert len(starts(api2)) == 1 and "expired" in thread_posts(api2)[-1]
-  assert b2.state.data["approvals"]["a1"]["status"] == "expired"
+  assert b2.state.data["approvals"][only_id(b2)]["status"] == "expired"

@@ -53,8 +53,11 @@ everyone in the channel: never put secrets or private owner data in one.
 SCHEDULING_PROMPT = """
 Scheduled posts: when someone asks for something to be done and posted on a \
 schedule (for example "every morning, report new AI releases here"), set it up \
-yourself; the owner already allowed this and needs no card. Put one block like \
-this in your reply:
+yourself with a block; the owner sees every new schedule. Each run is written by \
+a fresh chat that can only search the web and open public pages, unless the \
+owner gives that one schedule full access in Slack Bridge, so write \
+instructions that work with web research alone. Put one block like this in \
+your reply:
 
 ```mobius-schedule
 {{"action": "add", "title": "AI releases today", "instructions": "...", \
@@ -73,7 +76,8 @@ message. To post in another channel instead, add "channel": "#name" to the \
 block; the bridge accepts it only when the Möbius bot is in that channel and \
 the person asking is a member of it. \
 To stop one, use {{"action": "remove", "id": "<id>"}}, from where it posts or \
-where it was set up. {schedule_list}
+where it was set up; only the person who set it up, or someone with full \
+access, can stop it. {schedule_list}
 - The bridge replaces the block with a confirmation (or the reason it was \
 refused) before your reply reaches Slack, so add at most one plain sentence \
 of your own. If what or when is unclear, ask first instead.
@@ -117,6 +121,9 @@ LIMITED = "limited"
 ASK = "ask"        # confined like Limited, but may ask the owner to approve one task at full access
 LEVELS = (FULL, LIMITED, ASK)
 LIMITED_ACCESS = {"scope": "tools", "allow_tools": ["review-bot.queue_review", "web"]}
+# A scheduled post's chat runs unattended, so it gets only the web unless the
+# owner raised that one schedule to full access in the window.
+SCHEDULE_ACCESS = {"scope": "tools", "allow_tools": ["web"]}
 
 
 def system_prompt(app_id: str, level: str = FULL) -> str:
@@ -478,6 +485,7 @@ class ScheduleOrigin:
   where: str      # "#dev-team" or "a direct message", for people to read
   user: str       # Slack id of the person who asked
   user_name: str
+  level: str = LIMITED  # the asker's level: only Full may stop someone else's schedule
 
 
 @dataclass(frozen=True)
@@ -613,7 +621,8 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
   ``targets`` maps each of ``requested_channels(text)`` to the
   ``ScheduleTarget`` Slack confirmed, or to the reason it was refused; a block
   naming a channel missing from it is refused. Someone can remove a schedule
-  only from where it posts or where it was set up.
+  only from where it posts or where it was set up, and only their own unless
+  they have full access.
   """
   targets = targets or {}
   current = list(schedules)
@@ -643,6 +652,11 @@ def apply_schedule_blocks(text: str, origin: ScheduleOrigin, schedules: list,
       if origin.channel not in (found.get("channel"), found.get("asked_in")):
         return (f"⚠️ *{found['title']}* posts in {found.get('where') or 'another channel'}; "
                 "remove it from there.")
+      creator = found.get("created_by") or {}
+      if origin.level != FULL and origin.user != creator.get("id"):
+        return (f"⚠️ Only {creator.get('name') or 'the person who set it up'} or someone with "
+                f"full access can stop *{found['title']}*. The Möbius owner can also delete "
+                "it in Slack Bridge.")
       current.remove(found)
       changes.append(ScheduleChange("removed", found))
       return f"🗑️ Stopped *{found['title']}*. It won't post again."
@@ -710,6 +724,11 @@ def scheduled_request(schedule: dict, when: str, previous: str = "") -> str:
 # ```mobius-channel-note``` block the bridge carries out (so a Limited chat can
 # keep notes too), and only ever shown in the conversation they belong to.
 
+WATCHING = "watching"            # a read-along look: web only, reading other people's words
+# A note is shown only to chats at its writer's level or below, so words a
+# confined chat (or a look) saved never reach a chat with more access.
+NOTE_RANK = {FULL: 2, ASK: 1, LIMITED: 1, WATCHING: 0}
+
 CONTEXT_RECENT = 15              # channel messages before the thread
 CONTEXT_THREAD = 40              # earlier messages in the thread itself
 CONTEXT_OLDEST_SECONDS = 3 * 86400
@@ -732,7 +751,8 @@ what, a preference) or asks you to remember something here, save it:
 ```
 
 To drop an outdated note, use {"action": "remove", "id": "<id>"}. Notes are \
-used only in this conversation, and the owner can read and delete them. Never \
+used only in this conversation, by chats with the same access as yours or less, \
+and the owner can read and delete them. Never \
 save secrets, credentials or personal details. The bridge replaces the block \
 with a short confirmation, so add nothing about it yourself. Most turns save \
 nothing.
@@ -776,6 +796,18 @@ def _fit(lines: list[str], budget: int) -> list[str]:
   return list(reversed(kept))
 
 
+def note_rank(note: dict) -> int:
+  """How much access the chat that wrote a note had; a note from before notes
+  carried a level counts as the lowest."""
+  return NOTE_RANK.get(note.get("level"), 0)
+
+
+def notes_for(notes: list, level: str) -> list:
+  """The notes a chat at this level may see: those written at its level or above."""
+  rank = NOTE_RANK.get(level, 0)
+  return [n for n in notes if note_rank(n) >= rank]
+
+
 def notes_text(notes: list) -> str:
   return "\n".join(f"- ({n['id']}) {n['text']}" for n in notes)
 
@@ -809,11 +841,15 @@ class NoteChange:
   note: dict
 
 
-def apply_note_blocks(text: str, notes: list, new_id, by: str, now: int
-                      ) -> tuple[str, list, list[NoteChange]]:
+def apply_note_blocks(text: str, notes: list, new_id, by: str, now: int,
+                      level: str = WATCHING) -> tuple[str, list, list[NoteChange]]:
   """Carry out every note block in a reply: the reply with each block replaced
-  by a short result, the conversation's new notes, and what changed."""
+  by a short result, the conversation's new notes, and what changed.
+
+  A new note records ``level``, the writing chat's access. A chat can drop
+  only notes written at its level or below."""
   current = list(notes)
+  rank = NOTE_RANK.get(level, 0)
   changes: list[NoteChange] = []
 
   def handle(match: re.Match) -> str:
@@ -828,9 +864,9 @@ def apply_note_blocks(text: str, notes: list, new_id, by: str, now: int
         return ""
       if len(note) > MAX_NOTE_CHARS:
         note = note[:MAX_NOTE_CHARS - 1] + "…"
-      if any(n["text"].lower() == note.lower() for n in current):
+      if any(n["text"].lower() == note.lower() for n in notes_for(current, level)):
         return ""
-      item = {"id": new_id(), "text": note, "by": by, "at": now}
+      item = {"id": new_id(), "text": note, "by": by, "at": now, "level": level}
       current.append(item)
       changes.append(NoteChange("added", item))
       while len(current) > MAX_NOTES:
@@ -838,7 +874,7 @@ def apply_note_blocks(text: str, notes: list, new_id, by: str, now: int
       return "_📝 Noted for this conversation._"
     if action == "remove":
       found = next((n for n in current if n["id"] == str(cmd.get("id") or "")), None)
-      if found is None:
+      if found is None or note_rank(found) > rank:
         return ""
       current.remove(found)
       changes.append(NoteChange("removed", found))

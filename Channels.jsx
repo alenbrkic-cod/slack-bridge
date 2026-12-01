@@ -7,6 +7,13 @@ import { Chats, Eye, Lock, Notebook, Trash } from '@openai/apps-sdk-ui/component
 // and which notes were deleted. The job reads it every minute.
 const CHANNELS = 'channels.json'
 const OWNER = 'channels-owner.json'
+// Which chats a note reaches: those at its writer's level or below.
+const NOTE_LEVEL = {
+  full: 'given to every chat here',
+  limited: 'not given to Full chats',
+  ask: 'not given to Full chats',
+  watching: 'only for reading along',
+}
 
 export const CHANNELS_CSS = `
   .sbc-list { display: flex; flex-direction: column; }
@@ -112,7 +119,10 @@ function Notes({ notes, onDelete, busy }) {
         <div className="sbc-note" key={n.id}>
           <span className="sbc-note-text">
             {n.text}
-            <span className="sbc-note-by">from {n.by === 'watching' ? 'reading along' : (n.by || 'Slack')} · {ago(n.at)}</span>
+            <span className="sbc-note-by">
+              from {n.by === 'watching' ? 'reading along' : (n.by || 'Slack')}
+              {` · ${NOTE_LEVEL[n.level] || NOTE_LEVEL.watching}`} · {ago(n.at)}
+            </span>
           </span>
           <button type="button" className="sbc-del" disabled={busy} onClick={() => onDelete(n.id)}
             aria-label={`Delete note: ${n.text}`}>

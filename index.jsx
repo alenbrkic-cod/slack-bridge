@@ -34,10 +34,14 @@ const BOT_EVENTS = ['app_mention', 'message.im', 'message.channels', 'message.gr
 const NEEDS = { scopes: BOT_SCOPES, events: BOT_EVENTS }
 const STALE_SECONDS = 180
 // The bridge job writes schedules.json (it alone adds and runs schedules);
-// this window writes only schedule-owner.json, the owner's pauses and deletions.
+// this window writes only schedule-owner.json, the owner's pauses, deletions and
+// the schedules given full access (every other schedule runs with the web only).
 const SCHEDULES = 'schedules.json'
 const SCHEDULE_OWNER = 'schedule-owner.json'
-const LAST_RUN = { posted: 'Posted', skipped: 'Skipped (nothing to post)', failed: 'Didn’t post' }
+const LAST_RUN = {
+  posted: 'Posted', skipped: 'Skipped (nothing to post)', failed: 'Didn’t post',
+  stopped: 'Stopped before posting', waiting: 'Waiting',
+}
 
 const STATES = {
   connected: { tone: 'ok', title: 'Connected to Slack' },
@@ -70,6 +74,8 @@ const CSS = `
   .sb-version { color: var(--muted); font-size: 12.5px; margin: 6px 0 0; }
   .sb-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; }
   .sb-card h2 { font-size: 15px; margin: 0 0 12px; font-weight: 650; }
+  .sb-warn { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+  .sb-warn h2 { display: flex; align-items: center; gap: 8px; color: var(--warning-text); }
   .sb-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
   .sb-row:first-of-type { border-top: 0; }
   .sb-row-main { flex: 1; min-width: 0; }
@@ -158,7 +164,7 @@ function openChat(chatId) {
 
 function useSchedules() {
   const [list, setList] = useState([])
-  const [choices, setChoices] = useState({ paused: [], deleted: [] })
+  const [choices, setChoices] = useState({ paused: [], deleted: [], full: [] })
   const [error, setError] = useState('')
   const reload = useCallback(async () => {
     try {
@@ -166,7 +172,7 @@ function useSchedules() {
         window.mobius.storage.get(SCHEDULES), window.mobius.storage.get(SCHEDULE_OWNER),
       ])
       setList(Array.isArray(saved?.schedules) ? saved.schedules : [])
-      setChoices({ paused: owner?.paused || [], deleted: owner?.deleted || [] })
+      setChoices({ paused: owner?.paused || [], deleted: owner?.deleted || [], full: owner?.full || [] })
       setError('')
     } catch {
       setError('Couldn’t read the schedules. They will reload shortly.')
@@ -195,7 +201,14 @@ function Schedules({ state }) {
   }
   const remove = (id) => {
     setConfirming('')
-    save({ paused: choices.paused.filter((x) => x !== id), deleted: [...choices.deleted, id] })
+    save({
+      ...choices, paused: choices.paused.filter((x) => x !== id),
+      full: choices.full.filter((x) => x !== id), deleted: [...choices.deleted, id],
+    })
+  }
+  const setFull = (id, on) => {
+    setConfirming('')
+    save({ ...choices, full: on ? [...choices.full.filter((x) => x !== id), id] : choices.full.filter((x) => x !== id) })
   }
   return (
     <>
@@ -207,6 +220,7 @@ function Schedules({ state }) {
       )}
       {shown.map((s) => {
         const paused = choices.paused.includes(s.id)
+        const full = choices.full.includes(s.id)
         const last = s.last
         return (
           <div className="sb-sched" key={s.id}>
@@ -216,6 +230,10 @@ function Schedules({ state }) {
                 <div className="sb-row-title">{s.title}</div>
                 <div className="sb-row-hint">
                   {s.when} · {s.where} · set up by {s.created_by?.name || 'someone'}{s.asked_in && s.asked_in !== s.channel ? ` from ${s.asked_where || 'elsewhere'}` : ''}
+                </div>
+                <div className="sb-row-hint">
+                  {full ? 'Full access: runs as you, with everything your agent can reach'
+                    : 'Web only: searches the web and opens public pages'}
                 </div>
                 <div className="sb-row-hint">
                   {s.running ? 'Writing a post now…'
@@ -233,6 +251,16 @@ function Schedules({ state }) {
               <button type="button" className="sb-small" onClick={() => toggle(s.id)}>
                 {paused ? 'Resume' : 'Pause'}
               </button>
+              {full ? (
+                <button type="button" className="sb-small" onClick={() => setFull(s.id, false)}>Back to web only</button>
+              ) : confirming === `full:${s.id}` ? (
+                <>
+                  <button type="button" className="sb-small" onClick={() => setFull(s.id, true)}>Yes, run it as me</button>
+                  <button type="button" className="sb-small" onClick={() => setConfirming('')}>Keep web only</button>
+                </>
+              ) : (
+                <button type="button" className="sb-small" onClick={() => setConfirming(`full:${s.id}`)}>Give full access</button>
+              )}
               {confirming === s.id ? (
                 <>
                   <button type="button" className="sb-small danger" onClick={() => remove(s.id)}>Delete for good</button>
@@ -358,15 +386,27 @@ export default function App({ token }) {
 
         {error && <p className="sb-note" role="alert">{error}</p>}
 
+        {fresh && status?.confinement === 'unavailable' && (
+          <section className="sb-card sb-warn" role="status">
+            <h2><ExclamationMarkCircle width={18} height={18} aria-hidden="true" />Update Möbius to use the limited levels</h2>
+            <p className="sb-sub">
+              This Möbius can’t keep a chat to web access yet. Until it’s updated, the bot turns away
+              people at the default level and Ask first, reading along doesn’t look, and only
+              schedules you gave full access post. Full people work as usual.
+            </p>
+          </section>
+        )}
+
         <Approvals state={approvals} />
 
         <section className="sb-card">
           <h2>Scheduled posts</h2>
           <p className="sb-sub" style={{ marginBottom: 8 }}>
             People you allow can ask the bot to post on a schedule. Each post is written fresh by
-            your Möbius on your AI plan, with the current access of the person who set it up, and goes to the channel where it was asked for, or to another
-            channel the bot is in that the person asking belongs to. You get a notification when one
-            is added or fails.
+            your Möbius on your AI plan and goes to the channel where it was asked for, or to another
+            channel the bot is in that the person asking belongs to. Every schedule can only search
+            the web until you give it full access below. It waits while the person who set it up
+            can’t use the bot. You get a notification when one is added or fails.
           </p>
           <Schedules state={schedules} />
         </section>
