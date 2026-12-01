@@ -109,6 +109,21 @@ class FakeApi:
     chat["messages"].append({"role": "assistant", "id": mid, "ts": str(int(time.time() * 1000) + 5), "blocks": blocks})
     chat["running"] = False
     chat["pending_question_id"] = "q1" if question else None
+    chat["handoff"] = {"kind": "owner_input" if question else "none", "reason": None}
+
+  def park(self, chat_id, *, kind="memory", resumes=True, mid="p1"):
+    """End the turn the way Möbius parks it: an empty answer whose only block
+    is a pause note with its next check time. Whether Möbius will really
+    continue it is the chat's ``handoff``: ``automatic`` for a memory park,
+    ``recovery`` for a pause nobody resumes (a rate limit on app work)."""
+    pause = {"kind": kind, "check_at": "2026-12-01T13:07:46+00:00"}
+    chat = self.chats[chat_id]
+    chat["messages"].append({"role": "assistant", "id": mid, "content": "", "ts": str(int(time.time() * 1000) + 5),
+                             "blocks": [{"type": "error", "message": f"Paused: {kind}.",
+                                         "resumable": True, "pause": pause}]})
+    chat["running"] = False
+    chat["handoff"] = ({"kind": "automatic", "reason": kind} if resumes
+                       else {"kind": "recovery", "reason": "app_attributed_work"})
 
   def posts(self):
     return [p for m, p in self.calls if m == "chat.postMessage"]
@@ -159,6 +174,77 @@ def test_reply_is_the_text_after_the_last_tool_step():
   assert core.finished_reply(chat, 100, set()).text == "Done: 3 PRs."
   assert core.finished_reply(chat, 300, set()) is None     # older than the request
   assert core.finished_reply(chat, 100, {"a"}) is None     # already posted
+
+
+def test_a_turn_is_still_working_only_while_moebius_will_continue_it():
+  check_at = "2026-12-01T13:07:46+00:00"
+
+  def parked(kind, handoff):
+    pause = {"type": "error", "resumable": True, "pause": {"kind": kind, "check_at": check_at}}
+    return {"messages": [{"role": "user"}, {"role": "assistant", "blocks": [pause]}],
+            "handoff": {"kind": handoff, "reason": kind}}
+
+  assert not core.chat_is_idle(parked("memory", "automatic"))
+  # A limit pause carries a next check time too, but nobody resumes an app's turn from it.
+  assert core.chat_is_idle(parked("rate_limit", "recovery"))
+  assert core.chat_is_idle({"messages": [], "handoff": {"kind": "none", "reason": None}})
+  assert core.chat_is_idle(parked("memory", "none") | {"handoff": None})       # a Möbius without handoff
+  assert core.chat_is_idle({"messages": []})
+
+
+def test_a_turn_parked_for_memory_answers_slack_once_it_resumes(tmp_path):
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+
+  async def flow():
+    await b.on_event(ev(type="message", channel_type="im", user="UANA", text="status?", ts="7.0", channel="DANA"))
+    api.park("chat-1")
+    await asyncio.sleep(bridge.NO_ANSWER_SECONDS + 0.2)   # longer than an idle chat may stay silent
+    assert api.posts() == []
+    api.answer("chat-1", "All green.", mid="a2")
+    await settle(b)
+
+  asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == ["All green."]
+
+
+def test_a_pause_that_never_resumes_still_reports_no_answer(tmp_path):
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+
+  async def flow():
+    await b.on_event(ev(type="message", channel_type="im", user="UANA", text="status?", ts="7.0", channel="DANA"))
+    api.park("chat-1", kind="rate_limit", resumes=False)
+    await asyncio.wait_for(settle(b), bridge.NO_ANSWER_SECONDS + 2)   # stops waiting, as before 0.5.1
+
+  asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == ["(no written answer)"]
+  assert not b.state.threads["slack:T1:DANA:7.0"]["watching"]
+
+
+def test_following_a_thread_keeps_its_age_across_a_job_restart(tmp_path, monkeypatch):
+  monkeypatch.setattr(bridge, "GIVE_UP_SECONDS", 1.0)
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+
+  async def first_run():
+    await b.on_event(ev(type="message", channel_type="im", user="UANA", text="status?", ts="7.0", channel="DANA"))
+    api.park("chat-1")                     # resumes by itself, so the thread keeps waiting
+    await asyncio.sleep(0.6)
+    for task in b.watchers.values():       # the job ends
+      task.cancel()
+
+  asyncio.run(first_run())
+  assert api.posts() == []
+  again = bridge.Bridge(api, bridge.State(tmp_path / "s.json"), origin="https://m.example")  # the next job run
+  again.bot_user = BOT
+
+  async def second_run():
+    again.resume()
+    await asyncio.wait_for(settle(again), 0.8)   # less than a fresh GIVE_UP_SECONDS
+
+  asyncio.run(second_run())
+  assert [p["blocks"][0]["text"] for p in api.posts()][0].startswith("Stopped waiting for Möbius to answer.")
 
 
 def test_long_answers_split_under_slacks_limit():

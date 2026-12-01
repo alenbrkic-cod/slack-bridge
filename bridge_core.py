@@ -505,8 +505,24 @@ def finished_reply(chat: dict, since_ms: int, posted: set[str]) -> Reply | None:
   return None
 
 
+def resumes_by_itself(chat: dict) -> bool:
+  """Whether Möbius says it will continue this chat's turn on its own.
+
+  Möbius parks a turn (low memory headroom, a busy model, a restart) and
+  continues it later with a new answer. The chat read's ``handoff`` says
+  whether that continuation is really coming under the current policy:
+  ``automatic`` only then, ``recovery`` when the pause needs someone to tap
+  Resume (a rate limit on app-started work, retries used up). A pause note's
+  next-check time is not that signal: limit pauses carry one but an app's
+  turn is never resumed from them. A Möbius without ``handoff`` reads as
+  finished, as before.
+  """
+  return (chat.get("handoff") or {}).get("kind") == "automatic"
+
+
 def chat_is_idle(chat: dict) -> bool:
-  return not chat.get("running") and not chat.get("pending_messages")
+  return (not chat.get("running") and not chat.get("pending_messages")
+          and not resumes_by_itself(chat))
 
 
 def files_to_upload(files) -> tuple[list, list[str]]:
