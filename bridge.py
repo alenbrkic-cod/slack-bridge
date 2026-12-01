@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,11 +40,29 @@ REQUESTS_FILE = "requests.json"  # people who asked, written only by this job
 REQUEST_RENOTIFY_SECONDS = 24 * 3600
 WAITING_REACTION = "hourglass_flowing_sand"  # on a message whose sender awaits access
 WAITING_KEEP = 5
+REVIEW_COMPLETIONS_PATH = "/api/services/review-bot/slack-completions"
+REVIEW_LESSON_PATH = "/api/services/review-bot/slack-lesson"
+REVIEW_VERDICTS = {
+  "APPROVE": "Approved", "REQUEST_CHANGES": "Changes requested", "COMMENT": "Commented",
+}
+LESSON_DECISION_MESSAGES = {
+  "approved": "Your Review Bot suggestion was approved and added to the playbook.",
+  "sent": "Your Review Bot suggestion was approved and sent to the team. It isn't in the playbook yet.",
+}
 DECISION_POLL_SECONDS = 15
 CHECK_FAILED = "Möbius can't check access right now. Please try again shortly."  # how soon an Allow reaches the person waiting
 READ_FAILURES_BEFORE_GIVING_UP = 15     # about a minute of refused reads
 ACTIVITY_KEEP = 30
 SEEN_KEEP = 500
+SCHEDULE_OWNER_FILE = "schedule-owner.json"  # {"paused": [ids], "deleted": [ids]}, written only by the window
+SCHEDULE_TICK_SECONDS = 30
+SCHEDULE_AGENT_SECONDS = 60 * 60   # how long a scheduled run may take to write its post
+APPROVALS_FILE = "approvals.json"              # ask-first requests and their outcome, written only by this job
+APPROVALS_OWNER_FILE = "approvals-owner.json"  # {"decisions": {id: "approve" | "decline"}}, written only by the window
+CHANNELS_FILE = "channels.json"              # channels, notes and watch status, written only by this job
+CHANNEL_OWNER_FILE = "channels-owner.json"   # {"watched": [ids], "deleted_notes": [ids]}, written only by the window
+WATCH_TICK_SECONDS = 60
+CHANNEL_LIST_SECONDS = 30 * 60
 
 
 class VaultDenied(Exception):
@@ -52,6 +71,18 @@ class VaultDenied(Exception):
 
 class SlackError(Exception):
   pass
+
+
+class ScheduleProblem(Exception):
+  """Why a scheduled post wasn't made, in words for the owner."""
+
+
+class LimitUnavailable(Exception):
+  """This Möbius did not confirm a Limited chat's confinement, so no turn was sent."""
+
+
+LIMIT_UNAVAILABLE = ("Your access to this bot is Limited, and this Möbius can't enforce that "
+                     "yet, so I didn't start. Ask the owner to update Möbius.")
 
 
 class Mobius:
@@ -97,6 +128,15 @@ class Mobius:
     (the same pass an app's embedded chat panel uses), refreshed before
     its 15-minute expiry.
     """
+    session, instance = self._session(chat_id)
+    try:
+      return self.json("GET", f"/api/chats/{chat_id}?limit={limit}", bearer=session,
+                       headers={"X-Mobius-Embed-Instance": instance})
+    except RuntimeError:
+      self._readers.pop(chat_id, None)  # re-mint on the next poll
+      raise
+
+  def _session(self, chat_id: str) -> tuple[str, str]:
     instance = f"slack-bridge-job-{chat_id}"
     expiry, session = self._readers.get(chat_id, (0.0, ""))
     if time.time() >= expiry:
@@ -106,12 +146,33 @@ class Mobius:
                           {"instance_id": instance},
                           bearer=grant["capability"])["token"]
       self._readers[chat_id] = (time.time() + 12 * 60, session)
+    return session, instance
+
+  def generated_file(self, chat_id: str, name: str) -> bytes:
+    """One file an answer in this app's chat delivered, through the same
+    participant session, exchanged for a short-lived media pass."""
+    session, instance = self._session(chat_id)
+    media = self.json("POST", f"/api/chats/{chat_id}/media-token", {}, bearer=session,
+                      headers={"X-Mobius-Embed-Instance": instance})["token"]
+    path = f"/api/chats/{chat_id}/generated-files/{urllib.parse.quote(name, safe='')}"
+    status, _, payload = self.request("GET", path, bearer=media, timeout=120)
+    if status != 200:
+      raise RuntimeError(f"GET generated file -> {status}")
+    return payload
+
+  def upload_bytes(self, url: str, data: bytes) -> None:
+    """Send a file's bytes to the one-time upload address Slack issued.
+    The address itself is the permission, so no token goes with it."""
+    if not url.startswith("https://files.slack.com/"):
+      raise SlackError("Slack gave an unexpected upload address.")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/octet-stream")
     try:
-      return self.json("GET", f"/api/chats/{chat_id}?limit={limit}", bearer=session,
-                       headers={"X-Mobius-Embed-Instance": instance})
-    except RuntimeError:
-      self._readers.pop(chat_id, None)  # re-mint on the next poll
-      raise
+      with urllib.request.urlopen(req, timeout=300) as res:
+        if res.status != 200:
+          raise SlackError(f"file upload HTTP {res.status}")
+    except urllib.error.HTTPError as err:
+      raise SlackError(f"file upload HTTP {err.code}") from None
 
   # Slack, through the vault --------------------------------------------------
 
@@ -151,6 +212,13 @@ class State:
     self.data.setdefault("threads", {})
     self.data.setdefault("seen", [])
     self.data.setdefault("activity", [])
+    self.data.setdefault("schedules", [])       # written only by this job
+    self.data.setdefault("schedule_runs", {})   # id -> {slot, pending, last, last_text}
+    self.data.setdefault("notes", {})           # conversation id -> [{id, text, by, at}]
+    self.data.setdefault("note_where", {})      # conversation id -> "#dev", for the window
+    self.data.setdefault("watch", {})           # channel id -> buffer, counts, pending look
+    self.data.setdefault("approvals", {})       # id -> an ask-first request for the owner
+    self.data.setdefault("offered", {})         # thread scope -> when the bot offered help there
 
   def save(self) -> None:
     tmp = self.path.with_suffix(".tmp")
@@ -180,12 +248,17 @@ class Bridge:
     self.bot_user = ""
     self.bot_name = ""
     self.team_name = ""
+    self.team_id = ""
     self.status = {"state": "starting"}
     self.locks: dict[str, asyncio.Lock] = {}
     self.watchers: dict[str, asyncio.Task] = {}
     self.inflight: set[asyncio.Task] = set()
+    self.schedule_tasks: dict[str, asyncio.Task] = {}
     self._users: dict[str, tuple[float, dict]] = {}
     self._channels: dict[str, tuple[float, str]] = {}
+    self.channel_choices: dict = {}   # the owner's channels-owner.json, refreshed each watch tick
+    self.look_tasks: dict[str, asyncio.Task] = {}
+    self._listed_at = 0.0
 
   # Slack helpers --------------------------------------------------------------
 
@@ -197,6 +270,7 @@ class Bridge:
     self.bot_user = info.get("user_id", "")
     self.bot_name = info.get("user", "")
     self.team_name = info.get("team", "")
+    self.team_id = info.get("team_id", "")
 
   async def user(self, uid: str) -> dict:
     hit = self._users.get(uid)
@@ -270,11 +344,26 @@ class Bridge:
         "tag": f"slack-access.{who['id']}",
       })
 
+  async def record_member(self, user: dict, where: str) -> None:
+    """Note a workspace member who used the bot through workspace access, so
+    the owner can see them and raise them to Full or block them. Quiet: no
+    notification, since the owner already chose to let members in."""
+    members = self.state.data.setdefault("members", {})
+    who = core.person(user)
+    now = int(time.time())
+    entry = members.get(who["id"]) or {"first_at": now, "count": 0}
+    entry.update(who, last_at=now, where=where, count=entry["count"] + 1)
+    members[who["id"]] = entry
+    self.state.save()
+    await self.publish_requests()
+
   async def publish_requests(self) -> None:
     requests = self.state.data.get("requests") or {}
+    members = self.state.data.get("members") or {}
     await asyncio.to_thread(
       self.api.request, "PUT", f"/api/storage/apps/{self.api.app_id}/{REQUESTS_FILE}",
       {"requests": [r for r in requests.values() if not r.get("resolved")],
+       "members": list(members.values()),
        "updated_at": int(time.time())})
 
   async def settle_requests(self) -> None:
@@ -288,6 +377,11 @@ class Bridge:
     if decisions is None:
       return
     allowed, blocked = core.allowed_ids(decisions), core.blocked_ids(decisions)
+    if core.workspace_open(decisions):
+      # Turning workspace access on answers everyone still waiting who is a
+      # member of this workspace: they are let in at Limited and told so.
+      allowed = allowed | {uid for uid in open_ids if uid not in blocked
+                           and self.team_id and requests[uid].get("team_id") == self.team_id}
     changed = False
     for uid in open_ids:
       if uid not in allowed and uid not in blocked:
@@ -315,12 +409,116 @@ class Bridge:
 
   async def post(self, channel: str, thread_ts: str, markdown: str) -> None:
     for part in core.split_markdown(markdown) or ["(empty reply)"]:
-      await self.slack("chat.postMessage", {
-        "channel": channel, "thread_ts": thread_ts,
-        "text": core.fallback_text(part),
-        "blocks": [{"type": "markdown", "text": part}],
-        "unfurl_links": False,
-      }, as_json=True)
+      message = {
+        "channel": channel, "text": core.fallback_text(part),
+        "blocks": [{"type": "markdown", "text": part}], "unfurl_links": False,
+      }
+      if thread_ts:  # none for a scheduled post: it starts its own message
+        message["thread_ts"] = thread_ts
+      await self.slack("chat.postMessage", message, as_json=True)
+
+  async def post_files(self, thread: dict, files) -> None:
+    """Upload the files an answer delivered into its thread, after its text.
+
+    Slack's upload is three steps: ask for a one-time address, send the
+    bytes there, then share the uploaded files into the thread. Anything
+    that can't be uploaded is said in the thread, never silently dropped."""
+    chosen, problems = core.files_to_upload(files)
+    shared = []
+    for item in chosen:
+      try:
+        data = await asyncio.to_thread(self.api.generated_file, thread["chat_id"], item["name"])
+        slot = await self.slack("files.getUploadURLExternal",
+                                {"filename": item["name"], "length": len(data)})
+        await asyncio.to_thread(self.api.upload_bytes, slot["upload_url"], data)
+        shared.append({"id": slot["file_id"], "title": item["name"]})
+      except SlackError as exc:
+        if "missing_scope" in str(exc):
+          problems = [core.FILES_SCOPE_MISSING]
+          shared = []
+          break
+        problems.append(f"{item['name']} couldn't be uploaded ({str(exc)[:80]})")
+      except Exception as exc:  # noqa: BLE001 - say so in the thread, keep running
+        problems.append(f"{item['name']} couldn't be read from Möbius")
+        self.state.log(where=thread["channel"], chat_id=thread["chat_id"],
+                       outcome="file read failed", detail=f"{type(exc).__name__}: {str(exc)[:150]}")
+    if shared:
+      try:
+        # Form-encoded, with files as a JSON string, as Slack documents it.
+        await self.slack("files.completeUploadExternal", {
+          "files": json.dumps(shared), "channel_id": thread["channel"],
+          "thread_ts": thread["thread_ts"]})
+        self.state.log(where=thread["channel"], chat_id=thread["chat_id"],
+                       outcome=f"uploaded {len(shared)} file{'s' if len(shared) > 1 else ''}")
+      except SlackError as exc:
+        problems = [core.FILES_SCOPE_MISSING] if "missing_scope" in str(exc) else [
+          f"Slack refused to share the files ({str(exc)[:80]})"]
+    if problems:
+      note = "_" + "; ".join(problems) + "._" + self.link_suffix(thread["chat_id"])
+      try:
+        await self.post(thread["channel"], thread["thread_ts"], note)
+      except SlackError:
+        pass
+
+  def completion_posts(self, result: dict, threads: dict):
+    for review in result["completions"]:
+      thread = threads.get(review["chat_id"])
+      if thread and not thread.get("watching"):
+        verdict = REVIEW_VERDICTS[review["verdict"]]
+        yield (review["key"], thread["channel"], thread["thread_ts"],
+               f"**{verdict}** · [{review['pr']}]({review['url']})")
+    for decision in result.get("lesson_decisions", []):
+      if not self.team_id or decision["team"] != self.team_id:
+        continue
+      if "chat_id" in decision:
+        thread = threads.get(decision["chat_id"])
+        if not thread or thread.get("watching"):
+          continue
+      else:
+        thread = decision
+      yield (decision["key"], thread["channel"], thread["thread_ts"],
+             LESSON_DECISION_MESSAGES[decision["status"]])
+
+  async def deliver_review_completions(self) -> None:
+    # The original chat may have gone idle hours ago. Its persisted thread
+    # mapping, not a model-chosen channel or a guessed PR match, is the address.
+    team_scope = f"slack:{self.team_id}:"
+    threads = {t["chat_id"]: t for scope, t in self.state.threads.items()
+               if not t.get("watching") and (not self.team_id or scope.startswith(team_scope))}
+    receipts = self.state.data.setdefault("review_completion_receipts", [])
+    chat_ids = list(threads)
+    if not chat_ids and not receipts and not self.team_id:
+      return
+    for offset in range(0, max(1, len(chat_ids)), 100):
+      acknowledged = receipts[:100]
+      query = {"chat_ids": chat_ids[offset:offset + 100], "delivered": acknowledged}
+      if self.team_id:
+        query["team"] = self.team_id
+      status, _, raw = await asyncio.to_thread(self.api.request, "POST", REVIEW_COMPLETIONS_PATH, query)
+      if status in (403, 404):  # optional integration, not enabled on every instance
+        return
+      if status != 200:
+        raise RuntimeError(f"Review Bot completion check returned HTTP {status}.")
+      result = json.loads(raw)
+      self.status["review_completions_checked_at"] = int(time.time())
+      if self.team_id and "lesson_decisions" in result:
+        self.status["review_lesson_decisions_checked_at"] = self.status["review_completions_checked_at"]
+      if acknowledged:
+        del receipts[:len(acknowledged)]
+        self.state.save()
+      for key, channel, thread_ts, message in self.completion_posts(result, threads):
+        if key in receipts:
+          continue
+        try:
+          await self.post(channel, thread_ts, message)
+        except SlackError as exc:
+          self.state.log(outcome="review reply failed", detail=str(exc)[:200])
+          self.state.save()
+          if str(exc) == "ratelimited":
+            return
+          continue
+        receipts.append(key)
+        self.state.save()
 
   async def react(self, add: bool, channel: str, ts: str, name: str = "eyes") -> None:
     try:
@@ -332,6 +530,22 @@ class Bridge:
   def chat_link(self, chat_id: str) -> str:
     return f"{self.origin}/shell/?chat={chat_id}" if self.origin else ""
 
+  async def start_chat(self, body: dict, level: str, access: dict | None = None) -> dict:
+    """Start a scoped chat and its first turn at this level, or with exactly
+    ``access`` when given (a watched channel's web-only looks).
+
+    A confined chat is created first and its first turn sent only once Möbius
+    echoes the confined access back: an older Möbius ignores the request, and
+    a turn must never run in a chat the limit does not hold for."""
+    wanted = access or core.start_access(level).get("agent_access")
+    if wanted:
+      body = {**body, "agent_access": wanted}
+      created = await asyncio.to_thread(self.api.json, "POST", "/api/app-chats", {
+        k: v for k, v in body.items() if k not in ("content", "cid")})
+      if created.get("agent_access") != wanted:
+        raise LimitUnavailable()
+    return await asyncio.to_thread(self.api.json, "POST", "/api/app-chats/start", body)
+
   # Events ---------------------------------------------------------------------
 
   async def on_event(self, payload: dict) -> None:
@@ -340,8 +554,11 @@ class Bridge:
       return
     if self.state.seen(f"{msg.channel}:{msg.ts}"):
       return  # Slack retried, or delivered the same message twice
-    known = msg.scope in self.state.threads
+    known = (any(core.thread_key(msg.scope, level) in self.state.threads
+                 for level in core.LEVELS) or msg.scope in self.state.data["offered"])
     if not core.wants_turn(msg, known):
+      if not msg.is_dm and msg.thread_ts != msg.ts and msg.channel in self.watched():
+        await self.collect(msg)  # a thread reply: history reading only sees top-level messages
       return
     user = await self.user(msg.user)
     decisions = await self.access()
@@ -350,7 +567,9 @@ class Bridge:
     else:
       asked = (self.state.data.get("requests") or {}).get(msg.user) or {}
       pending = bool(asked) and not asked.get("resolved")
-      access = core.decide_access(user, decisions, requested=pending)
+      access = core.decide_access(user, decisions, requested=pending, team=self.team_id)
+    if access.member:
+      await self.record_member(user, await self.where(msg))
     if not access.allowed:
       where = await self.where(msg)
       if access.request:
@@ -361,11 +580,13 @@ class Bridge:
       if access.reason == CHECK_FAILED:  # a fault, not a decision: say so
         await self.post(msg.channel, msg.thread_ts, CHECK_FAILED)
       return
-    lock = self.locks.setdefault(msg.scope, asyncio.Lock())
+    key = core.thread_key(msg.scope, access.level)
+    lock = self.locks.setdefault(key, asyncio.Lock())
     async with lock:
-      await self.forward(msg, user)
+      await self.forward(msg, user, access.level)
 
-  async def forward(self, msg: core.Incoming, user: dict) -> None:
+  async def forward(self, msg: core.Incoming, user: dict, level: str) -> None:
+    key = core.thread_key(msg.scope, level)
     names = {}
     for uid in {m for m in core._MENTION.findall(msg.text) if m != self.bot_user}:
       try:
@@ -373,46 +594,86 @@ class Bridge:
       except SlackError:
         pass
     text = core.clean_text(msg.text, self.bot_user, names)
+    lesson = core.review_lesson(text)
+    if lesson is not None and await self.propose_review_lesson(msg, lesson, key):
+      return
     where = await self.where(msg)
     content = core.agent_message(msg, user, where, text)
     await self.react(True, msg.channel, msg.ts)
-    thread = self.state.threads.get(msg.scope)
+    thread = self.state.threads.get(key)
+    if thread is None:
+      background = await self.background(msg, where)
+      if background:
+        content += "\n\n" + background
     since = int(time.time() * 1000) - 1000
     cid = str(uuid.uuid4())
     try:
       if thread is None:
         label = f"{where} · {core.display_name(user)}"[:120]
         title = (f"Slack: {text}" if text else "Slack request")[:80]
-        started = await asyncio.to_thread(self.api.json, "POST", "/api/app-chats/start", {
-          "scope": msg.scope, "scope_label": label, "title": title,
-          "system_prompt": core.SYSTEM_PROMPT, "owner_visible": True,
+        started = await self.start_chat({
+          "scope": key, "scope_label": label, "title": title,
+          "system_prompt": core.system_prompt(self.api.app_id, level), "owner_visible": True,
           "content": content, "cid": cid,
-        })
+        }, level)
         chat_id = started.get("chat_id")
         if not chat_id:
           raise RuntimeError(f"no chat started: {started}")
         thread = {"chat_id": chat_id, "channel": msg.channel,
-                  "thread_ts": msg.thread_ts, "posted": []}
-        self.state.threads[msg.scope] = thread
+                  "thread_ts": msg.thread_ts, "posted": [], "level": level}
+        self.state.threads[key] = thread
       else:
         await asyncio.to_thread(self.api.json, "POST",
                                 f"/api/chats/{thread['chat_id']}/messages",
                                 {"content": content, "cid": cid})
     except Exception as exc:  # noqa: BLE001 - tell the sender, keep running
       await self.react(False, msg.channel, msg.ts)
-      self.state.log(user=msg.user, where=where, outcome="failed", detail=str(exc)[:200])
+      unenforced = isinstance(exc, LimitUnavailable)
+      self.state.log(user=msg.user, where=where, outcome="failed",
+                     detail="limited access not enforced by this Möbius" if unenforced
+                     else str(exc)[:200])
       self.state.save()
-      await self.post(msg.channel, msg.thread_ts,
+      await self.post(msg.channel, msg.thread_ts, LIMIT_UNAVAILABLE if unenforced else
                       "Möbius couldn't take this request right now. Please try again shortly.")
       return
     thread.setdefault("pending", []).append({"ts": msg.ts})
+    # Who asked last and where: a schedule set up in this turn posts there.
+    thread["where"] = where
+    thread["asker"] = {"id": msg.user, "name": core.display_name(user)}
     if not thread.get("watching"):
       thread["since"] = since  # a follow-up joins the answer already owed
     thread["watching"] = True
     self.state.log(user=msg.user, name=core.display_name(user), where=where,
-                   chat_id=thread["chat_id"], outcome="sent")
+                   chat_id=thread["chat_id"], outcome="sent", level=level)
     self.state.save()
-    self.watch(msg.scope)
+    self.watch(key)
+
+  async def propose_review_lesson(self, msg: core.Incoming, lesson: str, key: str) -> bool:
+    if not lesson:
+      answer = "Write your suggestion after **teach Review Bot:** and I’ll save it for approval."
+    elif len(lesson) > 2000:
+      answer = "Keep a suggestion under 2,000 characters and send it again."
+    else:
+      thread = self.state.threads.get(key) or {}
+      try:
+        status, _, payload = await asyncio.to_thread(
+          self.api.request, "POST", REVIEW_LESSON_PATH,
+          {"text": lesson, "team": msg.team, "channel": msg.channel, "ts": msg.ts,
+           "thread_ts": msg.thread_ts, "user": msg.user, "chat_id": thread.get("chat_id")},
+        )
+        if status in (403, 404):  # optional integration; use normal chat when absent
+          return False
+        if status != 200:
+          raise RuntimeError(f"Review Bot lesson submission returned HTTP {status}.")
+        answer = ("Suggestion saved. It’s waiting for approval in Review Bot."
+                  if json.loads(payload)["status"] == "pending"
+                  else "Review Bot already received this suggestion.")
+      except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        self.state.log(outcome="review suggestion failed", detail=str(exc)[:200])
+        answer = "I couldn’t confirm that Review Bot saved the suggestion. Check its approval queue before resending."
+    self.state.save()
+    await self.post(msg.channel, msg.thread_ts, answer)
+    return True
 
   # Replies ----------------------------------------------------------------------
 
@@ -454,17 +715,23 @@ class Bridge:
                             + self.link_suffix(chat_id))
           return
         continue
-      text = reply.text or "(no written answer)"
+      text = await self.apply_schedule_blocks(thread, reply.text)
+      text = await self.apply_note_blocks(thread["channel"], text, thread.get("where") or "",
+                                          (thread.get("asker") or {}).get("name") or "someone in Slack")
+      text = await self.apply_ask_blocks(thread, text)
+      text = text or "(no written answer)"
       if reply.asks_owner or chat.get("pending_question_id"):
         text += ("\n\n_Waiting for the Möbius owner to answer a question in Möbius._"
                  + self.link_suffix(chat_id))
       thread["posted"] = (list(posted) + [reply.message_id])[-50:]
       if reply.asks_owner or chat.get("pending_question_id"):
         await self.post(thread["channel"], thread["thread_ts"], text)
+        if reply.files:
+          await self.post_files(thread, reply.files)
         thread["since"] = int(time.time() * 1000) - 1000
         self.state.save()
         continue  # the owner's answer starts another turn; keep following it
-      await self.finish(scope, text)
+      await self.finish(scope, text, reply.files)
       return
     await self.finish(scope, "Stopped waiting for Möbius to answer." + self.link_suffix(chat_id))
 
@@ -472,12 +739,14 @@ class Bridge:
     link = self.chat_link(chat_id)
     return f" [Open in Möbius]({link})" if link else ""
 
-  async def finish(self, scope: str, text: str) -> None:
+  async def finish(self, scope: str, text: str, files=()) -> None:
     thread = self.state.threads[scope]
     try:
       await self.post(thread["channel"], thread["thread_ts"], text)
     except SlackError as exc:
       self.state.log(where=thread["channel"], outcome="reply failed", detail=str(exc)[:200])
+    if files:
+      await self.post_files(thread, files)
     for item in thread.get("pending") or []:
       await self.react(False, thread["channel"], item["ts"])
     thread["pending"] = []
@@ -488,6 +757,696 @@ class Bridge:
     for scope, thread in self.state.threads.items():
       if thread.get("watching"):
         self.watch(scope)
+
+  # Scheduled posts -----------------------------------------------------------------
+
+  @property
+  def schedules(self) -> list:
+    return self.state.data["schedules"]
+
+  def schedule_run(self, sid: str) -> dict:
+    return self.state.data["schedule_runs"].setdefault(sid, {})
+
+  async def apply_schedule_blocks(self, thread: dict, text: str) -> str:
+    """Carry out the schedule blocks in an answer before it reaches Slack."""
+    if "mobius-schedule" not in text:
+      return text
+    asker = thread.get("asker") or {}
+    where = thread.get("where")
+    if not where:  # a thread from before 0.4 never saved its place
+      channel = thread["channel"]
+      where = await self.where(core.Incoming(
+        team="", channel=channel, channel_type="im" if channel.startswith("D") else "channel",
+        user="", text="", ts="", thread_ts="", mentioned=False))
+    origin = core.ScheduleOrigin(
+      channel=thread["channel"], where=where,
+      user=asker.get("id") or "", user_name=asker.get("name") or "someone in Slack")
+    targets = {raw: await self.schedule_target(raw, origin.user)
+               for raw in core.requested_channels(text)}
+    text, schedules, changes = core.apply_schedule_blocks(
+      text, origin, self.schedules, lambda: uuid.uuid4().hex[:8], int(time.time() * 1000),
+      targets)
+    if not changes:
+      return text
+    self.state.data["schedules"] = schedules
+    for change in changes:
+      item = change.schedule
+      if change.kind == "removed":
+        self.state.data["schedule_runs"].pop(item["id"], None)
+      self.state.log(name=origin.user_name, where=origin.where, outcome=f"schedule {change.kind}",
+                     detail=f"{item['title']}: {core.describe_when(item)}")
+    self.state.save()
+    await self.publish_schedules()
+    for change in changes:
+      item = change.schedule
+      verb = "scheduled" if change.kind == "added" else "stopped"
+      body = f"{origin.user_name} {verb} “{item['title']}” in {item.get('where')}"
+      if change.kind == "added" and change.elsewhere:
+        body += f" (from {item.get('asked_where')})"
+      body += f": {core.describe_when(item)}." if change.kind == "added" else "."
+      await asyncio.to_thread(self.api.request, "POST", "/api/notifications/send", {
+        "title": "Slack schedule " + change.kind, "body": body[:900],
+        "source_type": "app", "source_id": str(self.api.app_id),
+        "target": f"/shell/?app={self.api.app_id}", "tag": f"slack-schedule.{item['id']}",
+      })
+    return text
+
+  async def bot_channels(self) -> dict:
+    """Channels the bot is in, id -> name (public and private)."""
+    found, cursor = {}, ""
+    for _ in range(20):
+      params = {"types": "public_channel,private_channel", "exclude_archived": "true",
+                "limit": "200"}
+      if cursor:
+        params["cursor"] = cursor
+      data = await self.slack("users.conversations", params)
+      for ch in data.get("channels") or []:
+        found[ch.get("id")] = ch.get("name") or ch.get("id")
+      cursor = (data.get("response_metadata") or {}).get("next_cursor") or ""
+      if not cursor:
+        break
+    return found
+
+  async def is_member(self, channel: str, user: str) -> bool:
+    cursor = ""
+    for _ in range(50):
+      params = {"channel": channel, "limit": "1000"}
+      if cursor:
+        params["cursor"] = cursor
+      data = await self.slack("conversations.members", params)
+      if user in (data.get("members") or []):
+        return True
+      cursor = (data.get("response_metadata") or {}).get("next_cursor") or ""
+      if not cursor:
+        return False
+    return False
+
+  async def schedule_target(self, raw: str, user: str):
+    """The channel a schedule block names, checked with Slack: a ScheduleTarget
+    when the bot is in it and ``user`` is a member, else the reason it isn't."""
+    ref = core.channel_ref(raw)
+    if ref is None:
+      return f"{raw} isn't a Slack channel; name it like #dev-team"
+    if not user:
+      return "the bridge couldn't tell who asked"
+    try:
+      channels = await self.bot_channels()
+      kind, value = ref
+      if kind == "id":
+        channel = value if value in channels else ""
+      else:
+        channel = next((cid for cid, name in channels.items() if name.lower() == value), "")
+      if not channel:
+        return (f"the Möbius bot isn't in {raw}; invite it there first "
+                "(it can only post in channels it's in)")
+      if not await self.is_member(channel, user):
+        return f"you're not a member of #{channels[channel]}, so you can't schedule posts there"
+    except SlackError as exc:
+      self.state.log(outcome="schedule channel check failed", detail=str(exc)[:200])
+      return f"Slack couldn't confirm {raw} right now; try again shortly"
+    return core.ScheduleTarget(channel=channel, where=f"#{channels[channel]}")
+
+  async def publish_schedules(self) -> None:
+    """The window's copy: every schedule with how its last run went."""
+    runs = self.state.data["schedule_runs"]
+    listed = []
+    for item in self.schedules:
+      run = runs.get(item["id"]) or {}
+      listed.append({**item, "when": core.describe_when(item), "last": run.get("last"),
+                     "running": bool(run.get("pending"))})
+    await asyncio.to_thread(
+      self.api.request, "PUT", f"/api/storage/apps/{self.api.app_id}/{core.SCHEDULES_FILE}",
+      {"schedules": listed, "updated_at": int(time.time())})
+
+  async def owner_schedule_choices(self) -> dict | None:
+    """The owner's pauses and deletions from the window; None if unreadable."""
+    def read() -> dict | None:
+      status, _, payload = self.api.request(
+        "GET", f"/api/storage/apps/{self.api.app_id}/{SCHEDULE_OWNER_FILE}")
+      if status == 404:
+        return {}
+      if status != 200:
+        return None
+      try:
+        data = json.loads(payload)
+      except ValueError:
+        return None
+      return data if isinstance(data, dict) else None
+    return await asyncio.to_thread(read)
+
+  async def tick_schedules(self, now: float | None = None) -> None:
+    """Drop what the owner deleted, then start every scheduled post now owed."""
+    choices = await self.owner_schedule_choices()
+    if choices is None:
+      return  # can't tell what the owner paused, so post nothing this round
+    deleted = set(choices.get("deleted") or [])
+    paused = set(choices.get("paused") or [])
+    if any(s["id"] in deleted for s in self.schedules):
+      self.state.data["schedules"] = [s for s in self.schedules if s["id"] not in deleted]
+      for sid in deleted:
+        self.state.data["schedule_runs"].pop(sid, None)
+      self.state.save()
+      await self.publish_schedules()
+    now = time.time() if now is None else now
+    for item in self.schedules:
+      sid = item["id"]
+      task = self.schedule_tasks.get(sid)
+      if sid in paused or (task and not task.done()):
+        continue
+      run = self.schedule_run(sid)
+      if run.get("pending"):
+        self.start_schedule_task(item)  # a post owed from an earlier run of the bridge
+        continue
+      slot = core.schedule_due(item, float(run.get("slot") or 0), now)
+      if slot is None:
+        continue
+      run["slot"] = slot  # claimed before it starts, so it is never posted twice
+      self.state.save()
+      self.start_schedule_task(item)
+
+  async def schedule_level(self, item: dict) -> str:
+    """A schedule runs at its creator's current level, read at each run: a
+    creator the owner narrowed or blocked (or a check that fails) runs it
+    Limited."""
+    return core.level_of(await self.access(), (item.get("created_by") or {}).get("id") or "")
+
+  def start_schedule_task(self, item: dict) -> None:
+    self.schedule_tasks[item["id"]] = asyncio.create_task(self.run_schedule(item))
+
+  async def run_schedule(self, item: dict) -> None:
+    sid = item["id"]
+    run = self.schedule_run(sid)
+    record: dict = {}
+    try:
+      if not run.get("pending"):
+        when = f"{datetime.now(core._zone(item['tz'])):%A %-d %B %Y, %H:%M} ({item['tz']})"
+        since = int(time.time() * 1000) - 1000
+        level = await self.schedule_level(item)
+        try:
+          started = await self.start_chat({
+            "scope": f"schedule:{sid}:{since}",
+            "scope_label": f"{item.get('where')} · scheduled",
+            "title": f"Scheduled: {item['title']}"[:80],
+            "system_prompt": core.SCHEDULED_SYSTEM_PROMPT, "owner_visible": True,
+            "content": core.scheduled_request(item, when, run.get("last_text") or ""),
+            "cid": str(uuid.uuid4()),
+          }, level)
+        except LimitUnavailable:
+          raise ScheduleProblem("Its creator has Limited access, which this Möbius can't "
+                                "enforce yet; update Möbius.") from None
+        if not started.get("chat_id"):
+          raise ScheduleProblem("Möbius couldn't start writing the post.")
+        run["pending"] = {"chat_id": started["chat_id"], "since": since, "started": time.time()}
+        self.state.save()
+        await self.publish_schedules()
+      pending = run["pending"]
+      record["chat_id"] = pending["chat_id"]
+      text = await self.scheduled_text(pending)
+      if text.upper().startswith(core.SCHEDULE_SKIP):
+        record.update(outcome="skipped", detail=text[len(core.SCHEDULE_SKIP):].strip()[:200])
+      else:
+        await self.post(item["channel"], "", text)
+        record["outcome"] = "posted"
+        run["last_text"] = text[:6000]
+    except asyncio.CancelledError:
+      raise  # the bridge is handing over; the next run picks the post up again
+    except ScheduleProblem as exc:
+      record.update(outcome="failed", detail=str(exc))
+    except SlackError as exc:
+      record.update(outcome="failed", detail=f"Slack refused the post ({str(exc)[:150]}).")
+    except Exception as exc:  # noqa: BLE001 - recorded for the owner, never fatal
+      record.update(outcome="failed", detail=f"{type(exc).__name__}: {str(exc)[:150]}")
+    record["at"] = int(time.time())
+    run.pop("pending", None)
+    run["last"] = record
+    self.state.log(where=item.get("where"), chat_id=record.get("chat_id"),
+                   outcome=f"scheduled post {record['outcome']}",
+                   detail=f"{item['title']}" + (f": {record['detail']}" if record.get("detail") else ""))
+    self.state.save()
+    await self.publish_schedules()
+    if record["outcome"] == "failed":
+      await asyncio.to_thread(self.api.request, "POST", "/api/notifications/send", {
+        "title": f"“{item['title']}” didn't post",
+        "body": f"Scheduled post for {item.get('where')}: {record['detail']}"[:900],
+        "source_type": "app", "source_id": str(self.api.app_id),
+        "target": f"/shell/?app={self.api.app_id}", "tag": f"slack-schedule.{sid}",
+      })
+
+  async def scheduled_text(self, pending: dict) -> str:
+    """Wait for the scheduled chat's finished post."""
+    chat_id, since = pending["chat_id"], int(pending["since"])
+    began = float(pending.get("started") or time.time())
+    last_busy = time.time()
+    while time.time() - began < SCHEDULE_AGENT_SECONDS:
+      await asyncio.sleep(POLL_SECONDS)
+      try:
+        chat = await asyncio.to_thread(self.api.read_chat, chat_id)
+      except Exception:  # noqa: BLE001 - transient; the deadline bounds it
+        continue
+      if not core.chat_is_idle(chat):
+        last_busy = time.time()
+        continue
+      reply = core.finished_reply(chat, since, set())
+      if (reply and reply.asks_owner) or chat.get("pending_question_id"):
+        raise ScheduleProblem("Möbius asked a question instead of writing the post.")
+      if reply is None:
+        if time.time() - last_busy > NO_ANSWER_SECONDS:
+          raise ScheduleProblem("Möbius finished without writing the post.")
+        continue
+      if not reply.text.strip():
+        raise ScheduleProblem("Möbius finished without writing the post.")
+      return reply.text.strip()
+    raise ScheduleProblem("Möbius took too long to write the post.")
+
+
+  # Ask-first approvals -------------------------------------------------------------
+
+  def new_approval_id(self) -> str:
+    seq = int(self.state.data.get("approval_seq") or 0) + 1
+    self.state.data["approval_seq"] = seq
+    return f"a{seq}"
+
+  async def apply_ask_blocks(self, thread: dict, text: str) -> str:
+    """Turn an ask-first chat's request for the owner into a pending approval."""
+    if "mobius-ask-owner" not in (text or ""):
+      return text
+    asker = thread.get("asker") or {}
+    approvals = self.state.data["approvals"]
+    waiting = sum(1 for a in approvals.values()
+                  if a.get("status") == "pending" and (a.get("person") or {}).get("id") == asker.get("id"))
+    origin = {"person": asker, "where": thread.get("where") or "", "channel": thread["channel"],
+              "thread_ts": thread["thread_ts"]}
+    cleaned, made = core.apply_ask_blocks(text, thread.get("level") or core.FULL, waiting,
+                                          self.new_approval_id, int(time.time()), origin)
+    for item in made:
+      approvals[item["id"]] = item
+      self.state.log(user=asker.get("id"), name=asker.get("name"), where=item["where"],
+                     outcome="asked the owner", detail=item["task"][:200])
+    if made:
+      self.state.save()
+      await self.publish_approvals()
+      for item in made:
+        await asyncio.to_thread(self.api.request, "POST", "/api/notifications/send", {
+          "title": "A Slack request needs your OK",
+          "body": f"{asker.get('name') or 'Someone'} in {item['where'] or 'Slack'}: {item['task']}"[:900],
+          "source_type": "app", "source_id": str(self.api.app_id),
+          "target": f"/shell/?app={self.api.app_id}", "tag": f"slack-approval.{item['id']}",
+        })
+    return cleaned
+
+  async def publish_approvals(self) -> None:
+    items = sorted(self.state.data["approvals"].values(), key=lambda a: a.get("asked_at", 0), reverse=True)
+    await asyncio.to_thread(
+      self.api.request, "PUT", f"/api/storage/apps/{self.api.app_id}/{APPROVALS_FILE}",
+      {"approvals": items[:50], "updated_at": int(time.time())})
+
+  async def owner_approval_choices(self) -> dict | None:
+    def read() -> dict | None:
+      status, _, payload = self.api.request(
+        "GET", f"/api/storage/apps/{self.api.app_id}/{APPROVALS_OWNER_FILE}")
+      if status == 404:
+        return {}
+      if status != 200:
+        return None
+      try:
+        data = json.loads(payload)
+      except ValueError:
+        return None
+      return data if isinstance(data, dict) else None
+    return await asyncio.to_thread(read)
+
+  async def settle_approvals(self, now: float | None = None) -> None:
+    """Carry out the owner's answers: an approved task runs once with full
+    access and answers in its thread; a declined or expired one is said there."""
+    approvals = self.state.data["approvals"]
+    waiting = [a for a in approvals.values() if a.get("status") == "pending"]
+    if not waiting:
+      return
+    choices = await self.owner_approval_choices()
+    if choices is None:
+      return
+    decisions = choices.get("decisions") or {}
+    now = time.time() if now is None else now
+    for item in waiting:
+      verdict = decisions.get(item["id"])
+      if verdict not in ("approve", "decline"):
+        if not core.approval_expired(item, now):
+          continue
+        verdict = "expire"
+      item["status"] = {"approve": "approved", "decline": "declined", "expire": "expired"}[verdict]
+      item["decided_at"] = int(now)
+      self.state.save()  # decided once, even if what follows fails
+      person = item.get("person") or {}
+      self.state.log(user=person.get("id"), name=person.get("name"), where=item.get("where"),
+                     outcome=f"owner {item['status']}", detail=item["task"][:200])
+      try:
+        if verdict == "approve":
+          await self.run_approved(item)
+        elif verdict == "decline":
+          await self.post(item["channel"], item["thread_ts"],
+                          "The Möbius owner didn't approve that request, so it wasn't done.")
+        else:
+          await self.post(item["channel"], item["thread_ts"],
+                          "The request for the Möbius owner expired without an answer, so it wasn't done. "
+                          "Ask again if it's still needed.")
+      except Exception as exc:  # noqa: BLE001 - recorded for the owner
+        item["problem"] = f"{type(exc).__name__}: {str(exc)[:150]}"
+        self.state.log(where=item.get("where"), outcome="approval failed", detail=item["problem"])
+      self.state.save()
+    if len(approvals) > 100:
+      for aid in sorted(approvals, key=lambda k: approvals[k].get("asked_at", 0))[:len(approvals) - 100]:
+        if approvals[aid].get("status") != "pending":
+          approvals.pop(aid)
+    await self.publish_approvals()
+
+  async def run_approved(self, item: dict) -> None:
+    """Start the one-off full-access chat for an approved task and follow its
+    answer into the thread it came from."""
+    key = f"approved:{item['id']}"
+    person = item.get("person") or {}
+    since = int(time.time() * 1000) - 1000
+    started = await self.start_chat({
+      "scope": key, "scope_label": f"{item.get('where') or 'Slack'} · approved for {person.get('name') or 'someone'}"[:120],
+      "title": f"Approved: {' '.join(item['task'].split())}"[:80],
+      "system_prompt": core.system_prompt(self.api.app_id, core.FULL) + core.APPROVED_PROMPT,
+      "owner_visible": True, "content": core.approved_request(item), "cid": str(uuid.uuid4()),
+    }, core.FULL)
+    chat_id = started.get("chat_id")
+    if not chat_id:
+      raise RuntimeError(f"no chat started: {started}")
+    item["chat_id"] = chat_id
+    self.state.threads[key] = {
+      "chat_id": chat_id, "channel": item["channel"], "thread_ts": item["thread_ts"], "posted": [],
+      "level": core.FULL, "where": item.get("where"), "asker": person, "since": since,
+      "watching": True, "pending": [], "approval": item["id"],
+    }
+    self.state.save()
+    await self.post(item["channel"], item["thread_ts"],
+                    "✅ The Möbius owner approved it. Working on it now with full access.")
+    self.watch(key)
+
+  # Channel context and notes ----------------------------------------------------
+
+  async def names_for(self, messages: list) -> dict[str, str]:
+    """Display names for everyone who wrote or is mentioned in these messages."""
+    ids: list[str] = []
+    for m in messages:
+      for uid in [m.get("user") or ""] + core._MENTION.findall(m.get("text") or ""):
+        if uid and uid != self.bot_user and uid not in ids:
+          ids.append(uid)
+    names = {}
+    for uid in ids[:30]:
+      try:
+        names[uid] = core.display_name(await self.user(uid))
+      except SlackError:
+        pass
+    return names
+
+  async def zones_for(self, messages: list) -> dict[str, str]:
+    """Each writer's time zone from their Slack profile, so a look can assume
+    where they are when a question leaves it out."""
+    zones = {}
+    for uid in dict.fromkeys(m.get("user") or "" for m in messages):
+      try:
+        tz = (await self.user(uid)).get("tz") if uid else ""
+      except SlackError:
+        tz = ""
+      if tz:
+        zones[uid] = tz
+    return zones
+
+  async def background(self, msg: core.Incoming, where: str) -> str:
+    """What a new chat should know: this conversation's notes, the thread so
+    far and the channel's recent messages. Any part Slack refuses is left out."""
+    thread: list = []
+    recent: list = []
+    if msg.thread_ts != msg.ts:
+      try:
+        got = await self.slack("conversations.replies", {
+          "channel": msg.channel, "ts": msg.thread_ts, "limit": core.CONTEXT_THREAD + 1})
+        thread = [m for m in got.get("messages") or [] if float(m.get("ts") or 0) < float(msg.ts)]
+      except (SlackError, ValueError):
+        pass
+    if not msg.is_dm:
+      try:
+        got = await self.slack("conversations.history", {
+          "channel": msg.channel, "latest": msg.thread_ts, "inclusive": "false",
+          "oldest": str(int(time.time() - core.CONTEXT_OLDEST_SECONDS)),
+          "limit": core.CONTEXT_RECENT})
+        recent = list(reversed(got.get("messages") or []))
+      except SlackError:
+        pass
+    names = await self.names_for(thread + recent)
+    return core.channel_context(where, recent, thread, self.notes(msg.channel), names, self.bot_user)
+
+  def notes(self, conversation: str) -> list:
+    return self.state.data["notes"].get(conversation) or []
+
+  def new_note_id(self) -> str:
+    seq = int(self.state.data.get("note_seq") or 0) + 1
+    self.state.data["note_seq"] = seq
+    return f"n{seq}"
+
+  async def apply_note_blocks(self, conversation: str, text: str, where: str, by: str) -> str:
+    """Save or drop the notes an answer asked for, before it reaches Slack."""
+    if "mobius-channel-note" not in (text or ""):
+      return text
+    cleaned, notes, changes = core.apply_note_blocks(
+      text, self.notes(conversation), self.new_note_id, by, int(time.time()))
+    if changes:
+      self.state.data["notes"][conversation] = notes
+      if where:
+        self.state.data["note_where"][conversation] = where
+      for change in changes:
+        self.state.log(where=where or conversation, outcome=f"note {change.kind}",
+                       detail=change.note["text"][:200])
+      self.state.save()
+      await self.publish_channels()
+    return cleaned
+
+  # Watched channels ---------------------------------------------------------------
+
+  def watched(self) -> set[str]:
+    return set(self.channel_choices.get("watched") or [])
+
+  def watch_state(self, channel: str) -> dict:
+    w = self.state.data["watch"].setdefault(channel, {})
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    if w.get("day") != today:
+      w.update(day=today, looks=0, offers=0)
+    w.setdefault("buffer", [])
+    return w
+
+  async def readable(self, messages: list, decisions: dict | None) -> list:
+    """The messages whose authors may use the bot. Nobody else's words are read."""
+    if decisions is None:
+      return []
+    kept = []
+    for m in messages:
+      try:
+        user = await self.user(m["user"])
+      except SlackError:
+        continue
+      if core.decide_access(user, decisions, False, team=self.team_id).allowed:
+        kept.append(m)
+    return kept
+
+  async def collect(self, msg: core.Incoming) -> None:
+    """Keep a thread reply in a watched channel for the next look."""
+    got = await self.readable([{"ts": msg.ts, "thread_ts": msg.thread_ts, "user": msg.user,
+                                "text": msg.text[:core.CONTEXT_MESSAGE_CHARS * 2]}], await self.access())
+    if got:
+      w = self.watch_state(msg.channel)
+      w["buffer"] = core.merge_waiting(w["buffer"], got)
+      self.state.save()
+
+  async def read_new(self, channel: str, now: float) -> bool:
+    """Read a watched channel's top-level messages since its bookmark, from
+    Slack's own history, so nothing is lost to a restart or a missed event.
+    Returns whether anything changed."""
+    w = self.watch_state(channel)
+    if not w.get("read_from"):
+      w["read_from"] = core.watch_start(self.channel_choices.get("updated_at"), now)
+    oldest = max(core.ts_value(w["read_from"]), core.ts_value(f"{now - core.WATCH_CATCHUP_SECONDS:.6f}"))
+    try:
+      got = await self.slack("conversations.history", {
+        "channel": channel, "oldest": str(oldest), "inclusive": "false",
+        "limit": core.WATCH_BUFFER_KEEP})
+    except SlackError as exc:
+      problem = f"reading the channel: {str(exc)[:150]}"
+      if w.get("read_problem") != problem:  # say it once, not every minute
+        w["read_problem"] = problem
+        self.state.log(where=await self.where(core.Incoming(
+          team="", channel=channel, channel_type="channel", user="", text="", ts="",
+          thread_ts="", mentioned=False)), outcome="error", detail=problem)
+        return True
+      return False
+    fresh, newest = core.history_since(got.get("messages") or [], str(oldest), self.bot_user)
+    changed = newest != w["read_from"] or bool(w.pop("read_problem", None))
+    w["read_from"] = newest
+    if fresh:
+      kept = await self.readable(fresh, await self.access())
+      if kept:
+        w["buffer"] = core.merge_waiting(w["buffer"], kept)
+        changed = True
+    return changed
+
+  async def owner_channel_choices(self) -> dict | None:
+    def read() -> dict | None:
+      status, _, payload = self.api.request(
+        "GET", f"/api/storage/apps/{self.api.app_id}/{CHANNEL_OWNER_FILE}")
+      if status == 404:
+        return {}
+      if status != 200:
+        return None
+      try:
+        data = json.loads(payload)
+      except ValueError:
+        return None
+      return data if isinstance(data, dict) else None
+    return await asyncio.to_thread(read)
+
+  async def refresh_channel_list(self) -> None:
+    """The channels the bot is in, for the window's list."""
+    found, cursor = [], ""
+    for _ in range(5):
+      params = {"types": "public_channel,private_channel", "exclude_archived": "true", "limit": 200}
+      if cursor:
+        params["cursor"] = cursor
+      got = await self.slack("users.conversations", params)
+      for c in got.get("channels") or []:
+        found.append({"id": c.get("id"), "name": c.get("name") or c.get("id"),
+                      "private": bool(c.get("is_private"))})
+      cursor = (got.get("response_metadata") or {}).get("next_cursor") or ""
+      if not cursor:
+        break
+    self.state.data["channel_list"] = sorted(found, key=lambda c: c["name"])
+    self._listed_at = time.time()
+
+  async def publish_channels(self) -> None:
+    watch = {}
+    for cid, w in self.state.data["watch"].items():
+      watch[cid] = {"waiting": len(w.get("buffer") or []), "looks": w.get("looks", 0),
+                    "offers": w.get("offers", 0), "day": w.get("day"),
+                    "last_look": w.get("last_look", 0), "last": w.get("last") or {},
+                    "looking": bool(w.get("pending"))}
+    notes = {cid: {"where": self.state.data["note_where"].get(cid, ""), "notes": items}
+             for cid, items in self.state.data["notes"].items() if items}
+    await asyncio.to_thread(
+      self.api.request, "PUT", f"/api/storage/apps/{self.api.app_id}/{CHANNELS_FILE}",
+      {"channels": self.state.data.get("channel_list") or [], "notes": notes, "watch": watch,
+       "limits": {"offers_per_day": core.MAX_OFFERS_PER_DAY, "looks_per_day": core.MAX_LOOKS_PER_DAY,
+                  "gap_minutes": core.WATCH_GAP_SECONDS // 60},
+       "updated_at": int(time.time())})
+
+  async def tick_watch(self, now: float | None = None) -> None:
+    """Apply the owner's channel choices, then start every look now due."""
+    choices = await self.owner_channel_choices()
+    if choices is None:
+      return  # can't tell which channels the owner watches: read nothing this round
+    self.channel_choices = choices
+    changed = False
+    deleted = set(choices.get("deleted_notes") or [])
+    for cid, items in self.state.data["notes"].items():
+      kept = [n for n in items if n["id"] not in deleted]
+      if len(kept) != len(items):
+        self.state.data["notes"][cid] = kept
+        changed = True
+    watched = self.watched()
+    for cid, w in self.state.data["watch"].items():
+      if cid not in watched and (w.get("buffer") or w.get("read_from")):
+        w["buffer"] = []  # switched off: forget what was waiting, and start
+        w.pop("read_from", None)  # from the moment it's next switched on
+        changed = True
+    if time.time() - self._listed_at > CHANNEL_LIST_SECONDS:
+      try:
+        await self.refresh_channel_list()
+        changed = True
+      except SlackError as exc:
+        self.state.log(outcome="error", detail=f"listing channels: {str(exc)[:150]}")
+        self._listed_at = time.time()
+    now = time.time() if now is None else now
+    for cid in watched:
+      task = self.look_tasks.get(cid)
+      if task and not task.done():
+        continue
+      w = self.watch_state(cid)
+      if not w.get("pending"):
+        changed = await self.read_new(cid, now) or changed
+      if w.get("pending") or core.look_due(w["buffer"], float(w.get("last_look") or 0), w["looks"], now):
+        self.look_tasks[cid] = asyncio.create_task(self.run_look(cid))
+        changed = True
+    if changed:
+      self.state.save()
+      await self.publish_channels()
+
+  async def run_look(self, channel: str) -> None:
+    """Read a watched channel's new messages and offer help if it is clearly useful."""
+    w = self.watch_state(channel)
+    record: dict = {}
+    where = await self.where(core.Incoming(team="", channel=channel, channel_type="channel",
+                                           user="", text="", ts="", thread_ts="", mentioned=False))
+    try:
+      if not w.get("pending"):
+        batch = w["buffer"]
+        w["buffer"] = []
+        w["last_look"] = time.time()
+        w["looks"] = w.get("looks", 0) + 1
+        since = int(time.time() * 1000) - 1000
+        names = await self.names_for(batch)
+        started = await self.start_chat({
+          "scope": f"watch:{channel}:{since}", "scope_label": f"{where} · watching",
+          "title": f"Watching {where}"[:80], "system_prompt": core.WATCH_SYSTEM_PROMPT,
+          "owner_visible": False, "cid": str(uuid.uuid4()),
+          "content": core.watch_request(where, batch, self.notes(channel), names, self.bot_user,
+                                        core.MAX_OFFERS_PER_DAY - w.get("offers", 0),
+                                        await self.zones_for(batch)),
+        }, core.LIMITED, access=core.WATCH_ACCESS)
+        if not started.get("chat_id"):
+          raise ScheduleProblem("Möbius couldn't start the look.")
+        w["pending"] = {"chat_id": started["chat_id"], "since": since, "started": time.time(),
+                        "messages": [{"ts": m["ts"], "thread_ts": m.get("thread_ts") or m["ts"]}
+                                     for m in batch]}
+        self.state.save()
+      pending = w["pending"]
+      record["chat_id"] = pending["chat_id"]
+      text = await self.scheduled_text(pending)
+      await self.apply_note_blocks(channel, text, where, "watching")
+      threads = {m["ts"]: m["thread_ts"] for m in pending.get("messages") or []}
+      offer = core.parse_offer(text, set(threads))
+      if offer is None:
+        record["outcome"] = "nothing to add"
+      elif w.get("offers", 0) >= core.MAX_OFFERS_PER_DAY:
+        record["outcome"] = "offer held back (daily limit)"
+      else:
+        thread_ts = threads[offer[0]]
+        await self.post(channel, thread_ts, offer[1] + core.OFFER_FOOTER)
+        self.state.data["offered"][f"slack:{self.team_id}:{channel}:{thread_ts}"] = int(time.time())
+        w["offers"] = w.get("offers", 0) + 1
+        record["outcome"] = "offered help"
+        record["detail"] = core.fallback_text(offer[1])
+    except asyncio.CancelledError:
+      raise  # handing over: the next run finishes this look
+    except LimitUnavailable:
+      record.update(outcome="failed", detail="this Möbius can't confine a watching look yet")
+    except ScheduleProblem as exc:
+      record.update(outcome="failed", detail=str(exc).replace("write the post", "finish the look")
+                    .replace("writing the post", "finishing the look"))
+    except SlackError as exc:
+      record.update(outcome="failed", detail=f"Slack refused the offer ({str(exc)[:150]}).")
+    except Exception as exc:  # noqa: BLE001 - recorded for the owner, never fatal
+      record.update(outcome="failed", detail=f"{type(exc).__name__}: {str(exc)[:150]}")
+    record["at"] = int(time.time())
+    w.pop("pending", None)
+    w["last"] = record
+    offered = self.state.data["offered"]
+    if len(offered) > 300:  # keep the newest offered threads
+      for scope in sorted(offered, key=offered.get)[:len(offered) - 300]:
+        offered.pop(scope)
+    self.state.log(where=where, chat_id=record.get("chat_id"), outcome=f"watching: {record['outcome']}",
+                   detail=record.get("detail", ""))
+    self.state.save()
+    await self.publish_channels()
 
 
 # Status shown in the app's window --------------------------------------------
@@ -558,6 +1517,12 @@ async def heartbeat(bridge: Bridge) -> None:
   """Refresh the window's status each minute so a stopped bridge shows as stopped."""
   while True:
     await asyncio.sleep(HEARTBEAT_SECONDS)
+    if bridge.status.get("state") == "connected":
+      try:
+        await bridge.deliver_review_completions()
+      except Exception as exc:  # a completion check must not take replies offline
+        bridge.state.log(outcome="review delivery check failed", detail=str(exc)[:200])
+        bridge.state.save()
     await asyncio.to_thread(write_status, bridge.api, bridge, **bridge.status)
 
 
@@ -569,6 +1534,34 @@ async def watch_decisions(bridge: Bridge) -> None:
       await bridge.settle_requests()
     except Exception as exc:  # noqa: BLE001 - try again on the next round
       bridge.state.log(outcome="error", detail=f"settling requests: {str(exc)[:200]}")
+    try:
+      await bridge.settle_approvals()
+    except Exception as exc:  # noqa: BLE001 - try again on the next round
+      bridge.state.log(outcome="error", detail=f"settling approvals: {str(exc)[:200]}")
+
+
+async def run_schedules(bridge: Bridge) -> None:
+  """Post each schedule's message when it is due."""
+  try:
+    await bridge.publish_schedules()
+  except Exception:  # noqa: BLE001 - the window's copy refreshes on the next change
+    pass
+  while True:
+    try:
+      await bridge.tick_schedules()
+    except Exception as exc:  # noqa: BLE001 - try again on the next round
+      bridge.state.log(outcome="error", detail=f"schedules: {str(exc)[:200]}")
+    await asyncio.sleep(SCHEDULE_TICK_SECONDS)
+
+
+async def watch_channels(bridge: Bridge) -> None:
+  """Keep the channel list, notes and watched channels' looks going."""
+  while True:
+    try:
+      await bridge.tick_watch()
+    except Exception as exc:  # noqa: BLE001 - try again on the next round
+      bridge.state.log(outcome="error", detail=f"watching: {str(exc)[:200]}")
+    await asyncio.sleep(WATCH_TICK_SECONDS)
 
 
 async def guard(bridge: Bridge, payload: dict) -> None:
@@ -607,6 +1600,8 @@ async def run(api: Mobius, state: State, origin: str) -> int:
   bridge.resume()
   beat = asyncio.create_task(heartbeat(bridge))
   decisions = asyncio.create_task(watch_decisions(bridge))
+  scheduled = asyncio.create_task(run_schedules(bridge))
+  watching = asyncio.create_task(watch_channels(bridge))
   try:
     await socket_loop(bridge, time.time() + RUN_SECONDS)
   except VaultDenied as exc:
@@ -614,11 +1609,13 @@ async def run(api: Mobius, state: State, origin: str) -> int:
   finally:
     beat.cancel()
     decisions.cancel()
+    scheduled.cancel()
+    watching.cancel()
   if bridge.inflight:  # let requests already taken reach Möbius before handing over
     await asyncio.wait(bridge.inflight, timeout=60)
   write_status(api, bridge, state="restarting",
                detail="Reconnecting with a fresh run; replies in progress continue.")
-  for task in bridge.watchers.values():
+  for task in [*bridge.watchers.values(), *bridge.schedule_tasks.values(), *bridge.look_tasks.values()]:
     task.cancel()
   state.save()
   return 0

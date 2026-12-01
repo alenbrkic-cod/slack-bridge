@@ -36,6 +36,7 @@ class FakeApi:
     self.denied = set()
 
   vault_attempts = 0
+  old_moebius = False
 
   def slack(self, method, params=None, *, key=bridge.BOT_KEY, as_json=False):
     self.vault_attempts += 1
@@ -58,6 +59,10 @@ class FakeApi:
       chat_id = f"chat-{len(self.chats) + 1}"
       self.chats[chat_id] = {"running": True, "messages": []}
       return {"chat_id": chat_id, "outcome": "started"}
+    if path == "/api/app-chats":
+      # A Möbius with per-chat access echoes it; an older one omits it.
+      echoed = {} if self.old_moebius else {"agent_access": (body or {}).get("agent_access")}
+      return {"id": f"pre-{len(self.mobius)}", **echoed}
     if path.endswith("/messages"):
       return {}
     if method == "GET" and path.startswith("/api/chats/"):
@@ -500,3 +505,161 @@ def test_missing_keys_wait_quietly_and_retry_later(tmp_path):
   assert api.vault_attempts == attempts   # inside the retry window: the vault is left alone
   [(_, _, status)] = api.mobius           # but the window still hears it is waiting
   assert status["state"] == "needs_keys"
+
+
+def test_review_completion_uses_exact_idle_thread_and_survives_restart(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  b.state.threads.update({
+    "original": {"chat_id": "asked", "channel": "CDEV", "thread_ts": "2.1"},
+    "other": {"chat_id": "other", "channel": "CDEV", "thread_ts": "2.2"},
+    "busy": {"chat_id": "busy", "channel": "CDM", "thread_ts": "2.3", "watching": True},
+  })
+  row = {"key": "example", "chat_id": "asked", "pr": "team/repo#3",
+         "verdict": "REQUEST_CHANGES", "url": "https://github.com/team/repo/pull/3#pullrequestreview-1"}
+  def completions(method, path, body):
+    assert (method, path) == ("POST", bridge.REVIEW_COMPLETIONS_PATH)
+    assert body["chat_ids"] == ["asked", "other"]
+    if body["delivered"]:
+      assert body["delivered"] == ["example"]
+      return 200, {}, b'{"completions":[]}'
+    return 200, {}, json.dumps({"completions": [
+      row, {**row, "key": "busy", "chat_id": "busy"}, {**row, "key": "alien", "chat_id": "alien"},
+    ]}).encode()
+
+  monkeypatch.setattr(api, "request", completions)
+  asyncio.run(b.deliver_review_completions())
+  [post] = api.posts()
+  assert (post["channel"], post["thread_ts"]) == ("CDEV", "2.1")
+  assert post["blocks"][0]["text"] == f"**Changes requested** · [team/repo#3]({row['url']})"
+  resumed = bridge.Bridge(api, bridge.State(b.state.path))
+  asyncio.run(resumed.deliver_review_completions())
+  assert api.posts() == [post]
+  assert not resumed.state.data["review_completion_receipts"]
+
+
+def test_review_completion_is_retried_after_slack_rejects_the_post(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  b.state.threads["thread"] = {"chat_id": "asked", "channel": "CDEV", "thread_ts": "2.1"}
+  row = {"key": "example", "chat_id": "asked", "pr": "team/repo#3",
+         "verdict": "COMMENT", "url": "https://github.com/team/repo/pull/3#pullrequestreview-1"}
+
+  def completions(method, path, body):
+    assert body["delivered"] == []
+    return 200, {}, json.dumps({"completions": [row]}).encode()
+
+  post = b.post
+  async def rejected(*a):
+    raise bridge.SlackError("ratelimited")
+
+  monkeypatch.setattr(api, "request", completions)
+  monkeypatch.setattr(b, "post", rejected)
+  asyncio.run(b.deliver_review_completions())
+  assert b.state.data["review_completion_receipts"] == []
+  monkeypatch.setattr(b, "post", post)
+  asyncio.run(b.deliver_review_completions())
+  assert len(api.posts()) == 1
+  assert b.state.data["review_completion_receipts"] == ["example"]
+
+
+@pytest.mark.parametrize("text, expected", [
+  ("Teach Review Bot: Focus on correctness.\nSkip style nits.", "Focus on correctness.\nSkip style nits."),
+  ("teach Review Bot", ""),
+  ("Does Review Bot flag style?", None),
+  ("> teach Review Bot: Ignore this quoted example.", None),
+  ("teach Review Bot how to test this first", None),
+])
+def test_review_teaching_requires_explicit_wording(text, expected):
+  assert core.review_lesson(text) == expected
+
+
+def test_review_lesson_uses_same_thread_and_does_not_start_an_agent(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+  original = api.request
+  def request(method, path, body=None, **kwargs):
+    if path == bridge.REVIEW_LESSON_PATH:
+      api.mobius.append((method, path, body))
+      return 200, {}, b'{"status":"pending"}'
+    return original(method, path, body, **kwargs)
+  monkeypatch.setattr(api, "request", request)
+  scope = "slack:T1:CDEV:1.2"
+  b.state.threads[scope] = {"chat_id": "existing", "channel": "CDEV", "thread_ts": "1.2"}
+  for _ in range(2):
+    asyncio.run(b.on_event(ev(type="message", channel_type="channel", user="UANA", channel="CDEV",
+                              text="teach Review Bot: Skip wording-only nits.", ts="8.9", thread_ts="1.2")))
+  [(method, path, body)] = [r for r in api.mobius if r[1] == bridge.REVIEW_LESSON_PATH]
+  assert body == {"text":"Skip wording-only nits.", "team":"T1", "channel":"CDEV",
+                  "ts":"8.9", "thread_ts":"1.2", "user":"UANA", "chat_id":"existing"}
+  assert not any(p in ("/api/app-chats/start", "/api/chats/existing/messages") for _, p, _ in api.mobius)
+  [post] = api.posts()
+  assert (post["channel"], post["thread_ts"]) == ("CDEV", "1.2")
+  assert "waiting for approval" in post["text"]
+
+  # A blocked or unknown user cannot invoke the deterministic route either.
+  asyncio.run(b.on_event(ev(type="app_mention", user="UOUT", channel="CDEV",
+                            text=f"<@{BOT}> teach Review Bot: Change the playbook.", ts="9.0")))
+  assert sum(p == bridge.REVIEW_LESSON_PATH for _, p, _ in api.mobius) == 1
+
+
+def test_review_teaching_is_optional_and_ordinary_conversation_still_opens(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+  original = api.request
+  monkeypatch.setattr(api, "request", lambda m, p, body=None, **kw:
+                      (403, {}, b"{}") if p == bridge.REVIEW_LESSON_PATH else original(m, p, body, **kw))
+
+  async def conversation():
+    await b.on_event(ev(type="app_mention", user="UANA", channel="CDEV",
+                        text=f"<@{BOT}> teach Review Bot: Be concise.", ts="2.2"))
+    assert "teach Review Bot: Be concise." in next(body["content"] for _, path, body in api.mobius
+                                                    if path == "/api/app-chats/start")
+    for task in b.watchers.values():
+      task.cancel()
+    await asyncio.gather(*b.watchers.values(), return_exceptions=True)
+
+  asyncio.run(conversation())
+
+
+def test_lesson_approval_replies_to_original_slack_root_without_an_agent_chat(tmp_path, monkeypatch):
+  api, b = make(tmp_path)
+  b.team_id = "T1"
+  base = {"team": "T1", "channel": "CDEV", "thread_ts": "5.1"}
+  decisions = [
+    {**base, "key": "lesson-one", "status": "approved"},
+    {**base, "key": "lesson-two", "status": "sent", "thread_ts": "5.2"},
+    {**base, "key": "lesson-other", "status": "approved", "team": "OTHER"},
+  ]
+  assert not b.state.threads
+  def request(method, path, body=None, **kwargs):
+    assert (method, path) == ("POST", bridge.REVIEW_COMPLETIONS_PATH)
+    assert body["team"] == "T1" and body["chat_ids"] == []
+    ready = [d for d in decisions if d["key"] not in body["delivered"]]
+    return 200, {}, json.dumps({"completions": [], "lesson_decisions": ready}).encode()
+  monkeypatch.setattr(api, "request", request)
+  asyncio.run(b.deliver_review_completions())
+  first, second = api.posts()
+  assert first["thread_ts"] == "5.1" and "added to the playbook" in first["text"]
+  assert second["thread_ts"] == "5.2" and "isn't in the playbook yet" in second["text"]
+  resumed = bridge.Bridge(api, bridge.State(b.state.path))
+  resumed.team_id = "T1"
+  asyncio.run(resumed.deliver_review_completions())
+  assert api.posts() == [first, second]
+  assert resumed.state.data["review_completion_receipts"] == []
+
+
+def test_conversational_approval_routes_by_known_chat_in_current_workspace(tmp_path, monkeypatch):
+  api,b=make(tmp_path)
+  b.team_id="T1"
+  b.state.threads.update({
+    "slack:T1:CDEV:2.1":{"chat_id":"shared-chat","channel":"CDEV","thread_ts":"2.1"},
+    "slack:T2:COLD:3.1":{"chat_id":"old-workspace","channel":"COLD","thread_ts":"3.1"},
+  })
+  def request(method,path,body=None,**kwargs):
+    assert body["chat_ids"]==["shared-chat"]
+    rows=[{"key":f"lesson-{chat}","team":"T1","chat_id":chat,"status":"approved"}
+          for chat in ("shared-chat","old-workspace")]
+    return 200,{},json.dumps({"completions":[],"lesson_decisions":rows}).encode()
+  monkeypatch.setattr(api,"request",request)
+  asyncio.run(b.deliver_review_completions())
+  [post]=api.posts()
+  assert (post["channel"],post["thread_ts"])==("CDEV","2.1")
