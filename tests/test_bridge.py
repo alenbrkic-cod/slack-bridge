@@ -222,6 +222,31 @@ def test_a_pause_that_never_resumes_still_reports_no_answer(tmp_path):
   assert not b.state.threads["slack:T1:DANA:7.0"]["watching"]
 
 
+def test_following_a_thread_keeps_its_age_across_a_job_restart(tmp_path, monkeypatch):
+  monkeypatch.setattr(bridge, "GIVE_UP_SECONDS", 1.0)
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+
+  async def first_run():
+    await b.on_event(ev(type="message", channel_type="im", user="UANA", text="status?", ts="7.0", channel="DANA"))
+    api.park("chat-1")                     # resumes by itself, so the thread keeps waiting
+    await asyncio.sleep(0.6)
+    for task in b.watchers.values():       # the job ends
+      task.cancel()
+
+  asyncio.run(first_run())
+  assert api.posts() == []
+  again = bridge.Bridge(api, bridge.State(tmp_path / "s.json"), origin="https://m.example")  # the next job run
+  again.bot_user = BOT
+
+  async def second_run():
+    again.resume()
+    await asyncio.wait_for(settle(again), 0.8)   # less than a fresh GIVE_UP_SECONDS
+
+  asyncio.run(second_run())
+  assert [p["blocks"][0]["text"] for p in api.posts()][0].startswith("Stopped waiting for Möbius to answer.")
+
+
 def test_long_answers_split_under_slacks_limit():
   parts = core.split_markdown(("para " * 300 + "\n\n") * 20)
   assert len(parts) > 1 and all(len(p) <= core.SLACK_MARKDOWN_LIMIT for p in parts)

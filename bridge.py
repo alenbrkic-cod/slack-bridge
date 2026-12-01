@@ -786,6 +786,7 @@ class Bridge:
     thread["asker"] = {"id": msg.user, "name": core.display_name(user)}
     if not thread.get("watching"):
       thread["since"] = since  # a follow-up joins the answer already owed
+      thread["watch_started"] = time.time()
     thread["watching"] = True
     self.state.log(user=msg.user, name=core.display_name(user), where=where,
                    chat_id=thread["chat_id"], outcome="sent", level=level)
@@ -831,7 +832,13 @@ class Bridge:
     """Post the chat's answers into the thread until it is idle and answered."""
     thread = self.state.threads[scope]
     chat_id = thread["chat_id"]
-    started = last_busy = time.time()
+    # Saved with the thread, so the job restarting every RUN_SECONDS
+    # doesn't restart the GIVE_UP_SECONDS clock.
+    if "watch_started" not in thread:  # saved before 0.5.1
+      thread["watch_started"] = time.time()
+      self.state.save()
+    started = float(thread["watch_started"])
+    last_busy = time.time()
     failures = 0
     while time.time() - started < GIVE_UP_SECONDS:
       await asyncio.sleep(POLL_SECONDS)
@@ -1347,7 +1354,7 @@ class Bridge:
     self.state.threads[key] = {
       "chat_id": chat_id, "channel": item["channel"], "thread_ts": item["thread_ts"], "posted": [],
       "level": core.FULL, "where": item.get("where"), "asker": person, "since": since,
-      "watching": True, "pending": [], "approval": item["id"],
+      "watching": True, "watch_started": time.time(), "pending": [], "approval": item["id"],
     }
     self.state.save()
     await self.post(item["channel"], item["thread_ts"],
