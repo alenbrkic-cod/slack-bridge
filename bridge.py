@@ -165,6 +165,44 @@ class Mobius:
       raise RuntimeError(f"GET generated file -> {status}")
     return payload
 
+  def upload_to_chat(self, chat_id: str, images: list[dict]) -> list[dict]:
+    """Save images as uploads in one of this app's chats, through the same
+    participant session, and return what Möbius recorded for each."""
+    session, instance = self._session(chat_id)
+    boundary = f"slackbridge{uuid.uuid4().hex}"
+    body = b""
+    for image in images:
+      name = image["name"].replace('"', "_").replace("\r", "_").replace("\n", "_")
+      body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; "
+               f"filename=\"{name}\"\r\nContent-Type: {image['mime_type']}\r\n\r\n").encode()
+      body += image["data"] + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    status, _, payload = self.request(
+      "POST", f"/api/chats/{chat_id}/uploads", raw=body, timeout=120,
+      content_type=f"multipart/form-data; boundary={boundary}", bearer=session,
+      headers={"X-Mobius-Embed-Instance": instance})
+    if status >= 400:
+      raise RuntimeError(f"POST uploads -> {status}: {payload[:200]!r}")
+    return json.loads(payload)
+
+  def slack_file(self, path: str) -> tuple[str, bytes]:
+    """One private Slack file, with the bot token added by the vault.
+    Returns its content type and bytes."""
+    status, headers, payload = self.request(
+      "GET", f"/api/keys/use/{BOT_KEY}/{core.SLACK_FILES_HOST}{path}", timeout=120)
+    lower = {k.lower(): v for k, v in headers.items()}
+    if lower.get("x-vault-denied") or status in (401, 403) and b"vault" in payload.lower():
+      raise VaultDenied("the owner hasn't allowed the bot token to download Slack files yet")
+    if status != 200:
+      raise SlackError(f"Slack answered HTTP {status}")
+    ctype = (lower.get("content-type") or "").split(";")[0].strip().lower()
+    if ctype not in core.IMAGE_TYPES:
+      # Without files:read Slack answers with its sign-in page, not the file.
+      raise SlackError("Slack didn't hand over the file (the app may need the files:read scope)")
+    if len(payload) > core.MAX_IMAGE_BYTES:
+      raise SlackError(f"over {core.MAX_IMAGE_BYTES // 2**20} MB")
+    return ctype, payload
+
   def upload_bytes(self, url: str, data: bytes) -> None:
     """Send a file's bytes to the one-time upload address Slack issued.
     The address itself is the permission, so no token goes with it."""
@@ -535,34 +573,82 @@ class Bridge:
   def chat_link(self, chat_id: str) -> str:
     return f"{self.origin}/shell/?chat={chat_id}" if self.origin else ""
 
-  async def start_chat(self, body: dict, level: str, access: dict | None = None) -> dict:
-    """Start a scoped chat and its first turn at this level, or with exactly
-    ``access`` when given (a watched channel's web-only looks).
+  async def create_chat(self, body: dict, wanted: dict | None) -> str:
+    """Create a scoped chat without a turn, confined to ``wanted`` when given.
 
-    A confined chat is created first and its first turn sent only once Möbius
-    echoes the confined access back: an older Möbius ignores the request, and
-    a turn must never run in a chat the limit does not hold for. Such a
-    Möbius is remembered for a few hours, so confined requests are refused
-    without leaving an empty chat behind each time."""
-    wanted = access or core.start_access(level).get("agent_access")
+    A confined chat must have Möbius echo the confined access back before any
+    turn goes to it: an older Möbius ignores the request, and a turn must
+    never run in a chat the limit does not hold for. Such a Möbius is
+    remembered for a few hours, so confined requests are refused without
+    leaving an empty chat behind each time."""
     if wanted:
       if time.time() - float(self.state.data.get("confine_unavailable_at") or 0) < CONFINE_RETRY_SECONDS:
         raise LimitUnavailable()
       body = {**body, "agent_access": wanted}
-      created = await asyncio.to_thread(self.api.json, "POST", "/api/app-chats", {
-        k: v for k, v in body.items() if k not in ("content", "cid")})
-      if created.get("agent_access") != wanted:
-        self.state.data["confine_unavailable_at"] = int(time.time())
-        self.state.save()
-        if created.get("id"):  # never used: keep it out of the owner's chat list
-          try:
-            await asyncio.to_thread(self.api.json, "PATCH", f"/api/app-chats/{created['id']}",
-                                    {"owner_visible": False})
-          except Exception:  # noqa: BLE001 - tidying only
-            pass
-        raise LimitUnavailable()
+    created = await asyncio.to_thread(self.api.json, "POST", "/api/app-chats", {
+      k: v for k, v in body.items() if k not in ("content", "cid")})
+    if wanted and created.get("agent_access") != wanted:
+      self.state.data["confine_unavailable_at"] = int(time.time())
+      self.state.save()
+      if created.get("id"):  # never used: keep it out of the owner's chat list
+        try:
+          await asyncio.to_thread(self.api.json, "PATCH", f"/api/app-chats/{created['id']}",
+                                  {"owner_visible": False})
+        except Exception:  # noqa: BLE001 - tidying only
+          pass
+      raise LimitUnavailable()
+    if wanted:
       self.state.data.pop("confine_unavailable_at", None)
+    return created["id"]
+
+  async def start_chat(self, body: dict, level: str, access: dict | None = None) -> dict:
+    """Start a scoped chat and its first turn at this level, or with exactly
+    ``access`` when given (a watched channel's web-only looks)."""
+    wanted = access or core.start_access(level).get("agent_access")
+    if wanted:
+      await self.create_chat(body, wanted)
+      body = {**body, "agent_access": wanted}
     return await asyncio.to_thread(self.api.json, "POST", "/api/app-chats/start", body)
+
+  async def fetch_images(self, msg: core.Incoming, where: str) -> tuple[list, list[str]]:
+    """Download the images a message carries from Slack. Anything that
+    can't be passed on is named with why, for the agent to tell the sender."""
+    chosen, skipped = core.images_to_fetch(msg.files)
+    images = []
+    for item in chosen:
+      try:
+        url = item["url"]
+        if not url:  # Slack sent the file as "check_file_info"
+          info = await self.slack("files.info", {"file": item["id"]})
+          meta = info.get("file") or {}
+          url = meta.get("url_private_download") or meta.get("url_private") or ""
+        path = core.slack_file_path(url)
+        if path is None:
+          raise SlackError("Slack gave an unexpected file address")
+        mime, data = await asyncio.to_thread(self.api.slack_file, path)
+        images.append({"name": item["name"], "mime_type": mime, "data": data})
+      except (VaultDenied, SlackError, OSError) as exc:
+        reason = str(exc).removeprefix("files.info: ")
+        if reason == "missing_scope":
+          reason = "the app needs the files:read scope"
+        skipped.append(f"{item['name']} (couldn't download it: {reason[:120]})")
+        self.state.log(user=msg.user, where=where, outcome="image not passed on",
+                       detail=f"{item['name']}: {reason[:150]}")
+    return images, skipped
+
+  async def attach(self, chat_id: str, images: list, where: str) -> tuple[list, list[str]]:
+    """Upload downloaded images into the chat; returns the message's
+    attachments and the names of any Möbius couldn't save."""
+    if not images:
+      return [], []
+    try:
+      saved = await asyncio.to_thread(self.api.upload_to_chat, chat_id, images)
+    except Exception as exc:  # noqa: BLE001 - the text still goes, the images are named
+      self.state.log(where=where, chat_id=chat_id, outcome="image not passed on",
+                     detail=f"upload: {str(exc)[:180]}")
+      return [], [f"{i['name']} (Möbius couldn't save it)" for i in images]
+    return [{"name": s["name"], "size": s.get("size", 0), "mime_type": s.get("mime_type", "")}
+            for s in saved], []
 
   # Events ---------------------------------------------------------------------
 
@@ -619,32 +705,49 @@ class Bridge:
     where = await self.where(msg)
     content = core.agent_message(msg, user, where, text)
     await self.react(True, msg.channel, msg.ts)
+    images, skipped = await self.fetch_images(msg, where) if msg.files else ([], [])
     thread = self.state.threads.get(key)
-    if thread is None:
-      background = await self.background(msg, where, level, decisions)
-      if background:
-        content += "\n\n" + background
+    background = await self.background(msg, where, level, decisions) if thread is None else ""
+
+    def compose(attached: int, problems: list[str]) -> str:
+      # The sender's words, then what came attached, then the channel context.
+      return (content + core.image_note(attached, problems)
+              + (f"\n\n{background}" if background else ""))
+
+    async def send(chat_id: str) -> None:
+      attachments, failed = await self.attach(chat_id, images, where)
+      payload = {"content": compose(len(attachments), skipped + failed), "cid": cid}
+      if attachments:
+        payload["attachments"] = attachments
+      await asyncio.to_thread(self.api.json, "POST", f"/api/chats/{chat_id}/messages", payload)
+
     since = int(time.time() * 1000) - 1000
     cid = str(uuid.uuid4())
     try:
       if thread is None:
         label = f"{where} · {core.display_name(user)}"[:120]
-        title = (f"Slack: {text}" if text else "Slack request")[:80]
-        started = await self.start_chat({
+        title = (f"Slack: {text}" if text else "Slack: image" if images else "Slack request")[:80]
+        body = {
           "scope": key, "scope_label": label, "title": title,
           "system_prompt": core.system_prompt(self.api.app_id, level), "owner_visible": True,
-          "content": content, "cid": cid,
-        }, level)
-        chat_id = started.get("chat_id")
-        if not chat_id:
-          raise RuntimeError(f"no chat started: {started}")
+        }
+        if images:
+          # Files need the chat to exist first, so it is created empty and
+          # its first turn sent as an ordinary message carrying them. The
+          # thread is kept from here, so a retry reuses the chat.
+          chat_id = await self.create_chat(body, core.start_access(level).get("agent_access"))
+        else:
+          started = await self.start_chat({**body, "content": compose(0, skipped), "cid": cid}, level)
+          chat_id = started.get("chat_id")
+          if not chat_id:
+            raise RuntimeError(f"no chat started: {started}")
         thread = {"chat_id": chat_id, "channel": msg.channel,
                   "thread_ts": msg.thread_ts, "posted": [], "level": level}
         self.state.threads[key] = thread
+        if images:
+          await send(chat_id)
       else:
-        await asyncio.to_thread(self.api.json, "POST",
-                                f"/api/chats/{thread['chat_id']}/messages",
-                                {"content": content, "cid": cid})
+        await send(thread["chat_id"])
     except Exception as exc:  # noqa: BLE001 - tell the sender, keep running
       await self.react(False, msg.channel, msg.ts)
       unenforced = isinstance(exc, LimitUnavailable)

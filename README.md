@@ -17,6 +17,15 @@ Replies in that thread continue the same conversation.
 
 ## Files
 
+People can send the bot images (PNG, JPEG, GIF or WebP) with their message, or
+on their own. The bridge downloads each one from Slack and attaches it to that
+message in the Möbius chat, where the agent looks at it: up to 5 images a
+message and 20 MB each. Other kinds of file, and anything past those limits,
+are named to the agent so it can tell the sender. Downloading needs the bot
+scope `files:read`, and the owner allowing the bot token on `files.slack.com`
+(the app window asks). Until both are in place, the bot answers the text and
+says it couldn't open the image.
+
 When the agent makes a file for a Slack request (a spreadsheet, PDF, image,
 chart), it saves it in Möbius's outbox for that chat. The bridge uploads each
 one into the thread right after the answer: up to 10 per answer and 100 MB
