@@ -230,23 +230,33 @@ MAX_IMAGE_BYTES = 20 * 2**20
 SLACK_FILES_HOST = "files.slack.com"
 
 
+def file_entry(item) -> dict | None:
+  """What the bridge keeps of one Slack file object (from an event or from
+  ``files.info``), or None when it isn't one."""
+  if not isinstance(item, dict) or not item.get("id"):
+    return None
+  return {
+    "id": item["id"],
+    "name": str(item.get("name") or item.get("title") or "file")[:200],
+    "mimetype": str(item.get("mimetype") or "").lower(),
+    "size": item.get("size") if isinstance(item.get("size"), int) else 0,
+    "url": item.get("url_private_download") or item.get("url_private") or "",
+  }
+
+
 def attached_files(event: dict) -> tuple:
   """The files a message event carries, as much as Slack told us about them.
 
-  A file Slack sends with ``file_access: check_file_info`` has no address
-  yet; the bridge asks ``files.info`` for it when it fetches the file."""
-  found = []
-  for item in event.get("files") or []:
-    if not isinstance(item, dict) or not item.get("id"):
-      continue
-    found.append({
-      "id": item["id"],
-      "name": str(item.get("name") or item.get("title") or "file")[:200],
-      "mimetype": str(item.get("mimetype") or "").lower(),
-      "size": item.get("size") if isinstance(item.get("size"), int) else 0,
-      "url": item.get("url_private_download") or item.get("url_private") or "",
-    })
-  return tuple(found)
+  A file Slack sends with ``file_access: check_file_info`` (Slack Connect)
+  carries only its id: no name, type, size or address. ``needs_lookup``
+  picks those out, and the bridge asks ``files.info`` for them before
+  choosing which to pass on."""
+  return tuple(f for f in map(file_entry, event.get("files") or []) if f)
+
+
+def needs_lookup(item: dict) -> bool:
+  """A file Slack sent without an address: its details come from files.info."""
+  return not item.get("url")
 
 
 def images_to_fetch(files) -> tuple[list, list[str]]:

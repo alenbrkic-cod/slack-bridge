@@ -39,10 +39,12 @@ class ImageApi(FakeApi):
       self.chats[path.split("/")[3]]["running"] = True
     return super().json(method, path, body)
 
+  files_info = None   # what files.info answers: a Slack file object, by id
+
   def slack(self, method, params=None, **kw):
     if method == "files.info":
       self.calls.append((method, params))
-      return {"ok": True, "file": {"url_private_download": URL}}
+      return {"ok": True, "file": (self.files_info or {})[params["file"]]}
     return super().slack(method, params, **kw)
 
   def slack_file(self, path):
@@ -51,10 +53,10 @@ class ImageApi(FakeApi):
       raise bridge.VaultDenied("the owner hasn't allowed the bot token to download Slack files yet")
     return "image/png", PNG
 
-  def upload_to_chat(self, chat_id, images):
-    self.uploads.append((chat_id, [i["name"] for i in images]))
-    return [{"name": i["name"], "size": len(i["data"]), "mime_type": i["mime_type"],
-             "path": f"/data/chats/{chat_id}/uploads/{i['name']}"} for i in images]
+  def upload_to_chat(self, chat_id, image):
+    self.uploads.append((chat_id, image["name"]))
+    return {"name": image["name"], "size": len(image["data"]), "mime_type": image["mime_type"],
+            "path": f"/data/chats/{chat_id}/uploads/{image['name']}"}
 
   def sent(self):
     return [(p, b) for m, p, b in self.mobius if p.endswith("/messages") or p == "/api/app-chats/start"]
@@ -118,7 +120,7 @@ def test_an_image_in_a_new_thread_is_attached_to_its_first_turn(tmp_path):
   assert not [p for p, _ in api.sent() if p == "/api/app-chats/start"]
   [(path, body)] = api.sent()
   chat_id = path.split("/")[3]
-  assert api.uploads == [(chat_id, ["shot.png"])]
+  assert api.uploads == [(chat_id, "shot.png")]
   assert body["attachments"] == [{"name": "shot.png", "size": len(PNG), "mime_type": "image/png"}]
   assert body["content"].index("what is this?") < body["content"].index("They attached an image")
   created = [b_ for m, p, b_ in api.mobius if p == "/api/app-chats"][0]
@@ -141,7 +143,8 @@ def test_an_older_moebius_gets_no_limited_turn_even_with_an_image(tmp_path):
   api.old_moebius = True
   api.access = {"allowed": [{"id": "UANA", "name": "Ana", "level": core.LIMITED}], "blocked": []}
   dm(api, b, answer=False)
-  assert api.sent() == [] and api.uploads == []
+  # Confinement is settled before anything is downloaded.
+  assert api.sent() == [] and api.uploads == [] and api.downloads == []
   assert api.posts()[-1]["text"] == core.fallback_text(bridge.LIMIT_UNAVAILABLE)
 
 
@@ -160,29 +163,86 @@ def test_an_image_slack_wont_hand_over_is_named_and_the_text_still_goes(tmp_path
   api, b = make(tmp_path, download_denied=True)
   dm(api, b)
   [(path, body)] = api.sent()
-  assert path == "/api/app-chats/start" and api.uploads == []
+  assert path.endswith("/messages") and api.uploads == [] and "attachments" not in body
   assert "shot.png (couldn't download it: the owner hasn't allowed" in body["content"]
   assert "They attached" not in body["content"]
   assert b.state.data["activity"][-1]["outcome"] == "image not passed on"
 
 
-def test_a_file_sent_without_an_address_is_looked_up_first(tmp_path):
+# What Slack documents for a Slack Connect file in a file_share event: an id
+# and nothing to choose by (no name, type, size or address).
+CHECK_FILE_INFO = {"id": "F1", "mode": "hosted", "file_access": "check_file_info",
+                   "created": 1700000000, "timestamp": 1700000000, "user": "UANA"}
+
+
+def test_a_slack_connect_file_is_looked_up_before_it_is_chosen(tmp_path):
   api, b = make(tmp_path)
-  dm(api, b, files=(image(url="", file_access="check_file_info"),))
+  api.files_info = {"F1": image()}
+  dm(api, b, files=(CHECK_FILE_INFO,))
   assert ("files.info", {"file": "F1"}) in api.calls
   assert api.downloads == ["/files-pri/T1-F1/download/shot.png"]
+  [(_, body)] = api.sent()
+  assert body["attachments"][0]["name"] == "shot.png"
+
+
+def test_a_slack_connect_file_gets_the_limits_of_what_it_really_is(tmp_path):
+  api, b = make(tmp_path)
+  api.files_info = {"F1": {"id": "F1", "name": "notes.pdf", "mimetype": "application/pdf", "size": 9},
+                    "F2": image(fid="F2", name="huge.jpg", mimetype="image/jpeg",
+                                size=core.MAX_IMAGE_BYTES + 1)}
+  dm(api, b, files=(CHECK_FILE_INFO, {**CHECK_FILE_INFO, "id": "F2"}))
+  assert api.downloads == []
+  [(_, body)] = api.sent()
+  assert "notes.pdf (only images are passed on)" in body["content"]
+  assert "huge.jpg (over 20 MB)" in body["content"]
+
+
+def test_a_failed_lookup_is_named_and_the_text_still_goes(tmp_path):
+  api, b = make(tmp_path)
+  api.files_info = {}   # files.info breaks (KeyError here)
+  dm(api, b, files=(CHECK_FILE_INFO,))
+  [(path, body)] = api.sent()
+  assert path == "/api/app-chats/start"
+  assert "file (couldn't look it up:" in body["content"]
+
+
+def test_a_broken_download_is_named_and_the_text_still_goes(tmp_path):
+  import http.client
+  api, b = make(tmp_path)
+
+  def truncated(path):
+    raise http.client.IncompleteRead(b"partial", 1000)  # not an OSError
+  api.slack_file = truncated
+  dm(api, b)
+  [(path, body)] = api.sent()
+  assert path.endswith("/messages") and "attachments" not in body
+  assert "what is this?" in body["content"]
+  assert "shot.png (couldn't download it: IncompleteRead" in body["content"]
+  assert b.state.threads
+
+
+def test_each_image_is_uploaded_on_its_own(tmp_path):
+  # Möbius refuses request bodies over 64 MiB; five 20 MB images in one would be.
+  api, b = make(tmp_path)
+  dm(api, b, files=(image(fid="F1", name="a.png"), image(fid="F2", name="b.png")))
+  assert [name for _, name in api.uploads] == ["a.png", "b.png"]
+  [(_, body)] = api.sent()
+  assert [a["name"] for a in body["attachments"]] == ["a.png", "b.png"]
+  assert "They attached 2 images" in body["content"]
 
 
 def test_a_failed_upload_still_sends_the_text_and_says_so(tmp_path):
   api, b = make(tmp_path)
 
-  def refuse(chat_id, images):
-    raise RuntimeError("POST uploads -> 413")
+  def refuse(chat_id, image):
+    if image["name"] == "b.png":
+      raise RuntimeError("POST uploads -> 413")
+    return {"name": image["name"], "size": len(image["data"]), "mime_type": image["mime_type"]}
   api.upload_to_chat = refuse
-  dm(api, b)
+  dm(api, b, files=(image(fid="F1", name="a.png"), image(fid="F2", name="b.png")))
   [(path, body)] = api.sent()
-  assert "attachments" not in body
-  assert "shot.png (Möbius couldn't save it)" in body["content"]
+  assert [a["name"] for a in body["attachments"]] == ["a.png"]
+  assert "b.png (Möbius couldn't save it)" in body["content"]
 
 
 def test_an_image_alone_is_enough_to_start_a_chat(tmp_path):
@@ -194,7 +254,7 @@ def test_an_image_alone_is_enough_to_start_a_chat(tmp_path):
   assert "(no text)" in body["content"] and body["attachments"]
 
 
-def test_upload_to_chat_sends_one_multipart_request_through_the_chat_session(monkeypatch):
+def test_upload_to_chat_sends_one_image_through_the_chat_session(monkeypatch):
   api = bridge.Mobius("http://m", "app-token", "7")
   monkeypatch.setattr(api, "_session", lambda chat_id: ("session", "inst"))
   seen = {}
@@ -203,11 +263,12 @@ def test_upload_to_chat_sends_one_multipart_request_through_the_chat_session(mon
     seen.update(method=method, path=path, raw=raw, ctype=content_type, bearer=bearer, headers=headers)
     return 200, {}, b'[{"name": "shot.png", "size": 40, "mime_type": "image/png"}]'
   monkeypatch.setattr(api, "request", request)
-  saved = api.upload_to_chat("c1", [{"name": 'sh"ot.png', "mime_type": "image/png", "data": PNG}])
-  assert saved[0]["name"] == "shot.png"
+  saved = api.upload_to_chat("c1", {"name": 'sh"ot.png', "mime_type": "image/png", "data": PNG})
+  assert saved["name"] == "shot.png"
   assert seen["path"] == "/api/chats/c1/uploads" and seen["bearer"] == "session"
   assert seen["headers"] == {"X-Mobius-Embed-Instance": "inst"}
   assert seen["ctype"].startswith("multipart/form-data; boundary=")
+  assert seen["raw"].count(b"Content-Disposition") == 1 and seen["raw"].endswith(b"--\r\n")
   assert b'name="files"; filename="sh_ot.png"' in seen["raw"] and PNG in seen["raw"]
 
 
@@ -217,6 +278,7 @@ def test_slack_file_refuses_anything_but_an_image(monkeypatch):
     (200, {"Content-Type": "image/png"}, PNG),
     (200, {"Content-Type": "text/html; charset=utf-8"}, b"<html>sign in</html>"),
     (403, {"X-Vault-Denied": "1"}, b"{}"),
+    (302, {"X-Vault-Location": "https://slack.com/signin"}, b""),
   ])
   paths = []
 
@@ -236,3 +298,8 @@ def test_slack_file_refuses_anything_but_an_image(monkeypatch):
     raise AssertionError("a vault refusal was ignored")
   except bridge.VaultDenied:
     pass
+  try:
+    api.slack_file("/files-pri/a")
+    raise AssertionError("a redirect was taken for the file")
+  except bridge.SlackError as exc:
+    assert "files:read" in str(exc)

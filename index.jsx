@@ -356,8 +356,12 @@ export default function App({ token }) {
   if (!fresh) stateName = 'offline'
   const view = STATES[stateName] || STATES.offline
   const widening = (value) => typeof value === 'string' && value.startsWith('sites-')
-  const imagesWaiting = KEY_REQUESTS.some((r) => widening(keys[r.key]))
-  const keysReady = (KEY_REQUESTS.every((r) => keys[r.key] === 'granted') || stateName === 'connected') && !imagesWaiting
+  // A declined site is settled: asking again only gets the same refusal, so
+  // it counts as ready and the owner changes it in Settings › Keys.
+  const imagesDeclined = (value) => value === 'sites-denied'
+  const imagesWaiting = KEY_REQUESTS.some((r) => widening(keys[r.key]) && !imagesDeclined(keys[r.key]))
+  const keysReady = (KEY_REQUESTS.every((r) => keys[r.key] === 'granted' || imagesDeclined(keys[r.key]))
+    || stateName === 'connected') && !imagesWaiting
   const activity = status?.activity || []
 
   let sub = 'Möbius checks for the connection every minute.'
@@ -458,7 +462,12 @@ export default function App({ token }) {
               <div className="sb-row-main">
                 <div className="sb-row-title">{r.label}</div>
                 <div className="sb-row-hint">{r.hint}</div>
-                {widening(keys[r.key]) && (
+                {imagesDeclined(keys[r.key]) ? (
+                  <div className="sb-row-hint">
+                    You declined image downloads for this token, so the bot tells people it couldn’t
+                    open their images. To allow them, open Settings › Keys.
+                  </div>
+                ) : widening(keys[r.key]) && (
                   <div className="sb-row-hint">
                     To see images people send the bot, allow this token on files.slack.com. Until then,
                     the bot answers their text and tells them it couldn’t open the image.
