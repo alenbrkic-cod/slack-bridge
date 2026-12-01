@@ -110,6 +110,18 @@ class FakeApi:
     chat["running"] = False
     chat["pending_question_id"] = "q1" if question else None
 
+  def park(self, chat_id, *, check_at="2026-12-01T13:07:46+00:00", mid="p1"):
+    """End the turn the way Möbius parks it for memory headroom: an empty
+    answer whose only block is a pause note that resumes by itself."""
+    pause = {"kind": "memory"}
+    if check_at:
+      pause["check_at"] = check_at
+    chat = self.chats[chat_id]
+    chat["messages"].append({"role": "assistant", "id": mid, "content": "", "ts": str(int(time.time() * 1000) + 5),
+                             "blocks": [{"type": "error", "message": "Waiting for memory headroom.",
+                                         "resumable": True, "pause": pause}]})
+    chat["running"] = False
+
   def posts(self):
     return [p for m, p in self.calls if m == "chat.postMessage"]
 
@@ -159,6 +171,36 @@ def test_reply_is_the_text_after_the_last_tool_step():
   assert core.finished_reply(chat, 100, set()).text == "Done: 3 PRs."
   assert core.finished_reply(chat, 300, set()) is None     # older than the request
   assert core.finished_reply(chat, 100, {"a"}) is None     # already posted
+
+
+def test_a_turn_parked_until_a_later_check_is_still_working():
+  def ended_with(block):
+    return {"messages": [{"role": "user"}, {"role": "assistant", "blocks": [block]}]}
+
+  parked = {"type": "error", "resumable": True, "pause": {"kind": "memory", "check_at": "2026-12-01T13:07:46+00:00"}}
+  needs_a_tap = {"type": "error", "resumable": True, "pause": {"kind": "credits"}}
+  assert not core.chat_is_idle(ended_with(parked))
+  assert core.chat_is_idle(ended_with(needs_a_tap))       # nobody resumes it automatically
+  assert core.chat_is_idle(ended_with({"type": "text", "content": "Done."}))
+  resumed = ended_with(parked)
+  resumed["messages"].append({"role": "assistant", "blocks": [{"type": "text", "content": "Done."}]})
+  assert core.chat_is_idle(resumed)
+
+
+def test_a_turn_parked_for_memory_answers_slack_once_it_resumes(tmp_path):
+  api, b = make(tmp_path)
+  b.bot_user = BOT
+
+  async def flow():
+    await b.on_event(ev(type="message", channel_type="im", user="UANA", text="status?", ts="7.0", channel="DANA"))
+    api.park("chat-1")
+    await asyncio.sleep(bridge.NO_ANSWER_SECONDS + 0.2)   # longer than an idle chat may stay silent
+    assert api.posts() == []
+    api.answer("chat-1", "All green.", mid="a2")
+    await settle(b)
+
+  asyncio.run(flow())
+  assert [p["blocks"][0]["text"] for p in api.posts()] == ["All green."]
 
 
 def test_long_answers_split_under_slacks_limit():

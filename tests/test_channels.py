@@ -397,6 +397,25 @@ def test_a_look_runs_hidden_and_web_only_and_says_nothing_when_it_has_nothing(tm
   assert w["buffer"] == [] and w["looks"] == 1 and w["last"]["outcome"] == "nothing to add"
 
 
+def test_a_look_parked_for_memory_waits_for_its_answer_instead_of_failing(tmp_path):
+  api, b = bridge_with(tmp_path, owner={"watched": ["CDEV"]})
+  api.access = {"allowed": [ANA], "blocked": []}
+
+  async def flow():
+    await b.tick_watch()
+    await b.on_event(plain("95.0", thread_ts="94.0"))
+    await b.tick_watch(now=time.time() + core.WATCH_SETTLE_SECONDS + 95)
+    await asyncio.sleep(0.05)
+    api.park("chat-1")
+    await asyncio.sleep(bridge.NO_ANSWER_SECONDS + 0.2)
+    assert not b.look_tasks["CDEV"].done()
+    api.answer("chat-1", core.NOTHING, mid="a2")
+    await asyncio.wait_for(b.look_tasks["CDEV"], 3)
+
+  asyncio.run(flow())
+  assert b.watch_state("CDEV")["last"]["outcome"] == "nothing to add"
+
+
 def offer(ts="95.0", text="The build cache was purged this morning; [status page](https://example.com)."):
   return f"```mobius-offer\n{json.dumps({'reply_to': ts, 'text': text})}\n```"
 
