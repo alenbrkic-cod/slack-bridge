@@ -506,21 +506,18 @@ def finished_reply(chat: dict, since_ms: int, posted: set[str]) -> Reply | None:
 
 
 def resumes_by_itself(chat: dict) -> bool:
-  """Whether the latest turn is parked and Möbius will continue it on its own.
+  """Whether Möbius says it will continue this chat's turn on its own.
 
-  Möbius parks a turn (low memory headroom, a rate limit, a busy model) by
-  ending it with a pause note that carries the time of its next automatic
-  check; the continuation arrives later as a new answer. Pauses that wait
-  for someone to tap Resume carry no such time and count as finished.
+  Möbius parks a turn (low memory headroom, a busy model, a restart) and
+  continues it later with a new answer. The chat read's ``handoff`` says
+  whether that continuation is really coming under the current policy:
+  ``automatic`` only then, ``recovery`` when the pause needs someone to tap
+  Resume (a rate limit on app-started work, retries used up). A pause note's
+  next-check time is not that signal: limit pauses carry one but an app's
+  turn is never resumed from them. A Möbius without ``handoff`` reads as
+  finished, as before.
   """
-  for message in reversed(chat.get("messages") or []):
-    if message.get("role") != "assistant":
-      continue
-    blocks = message.get("blocks") or []
-    last = blocks[-1] if blocks else {}
-    pause = last.get("pause") if last.get("type") == "error" else None
-    return isinstance(pause, dict) and bool(pause.get("check_at"))
-  return False
+  return (chat.get("handoff") or {}).get("kind") == "automatic"
 
 
 def chat_is_idle(chat: dict) -> bool:
