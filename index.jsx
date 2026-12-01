@@ -14,8 +14,11 @@ const KEY_REQUESTS = [
     key: BOT_KEY,
     label: 'Bot token',
     hint: 'Starts with xoxb-. Slack › OAuth & Permissions › Bot User OAuth Token.',
-    reason: 'Reads and answers Slack messages sent to the Möbius bot.',
-    sites: [{ host: 'slack.com', methods: ['POST'], paths: ['/api/*'] }],
+    reason: 'Reads and answers Slack messages sent to the Möbius bot, and downloads the images people send it.',
+    sites: [
+      { host: 'slack.com', methods: ['POST'], paths: ['/api/*'] },
+      { host: 'files.slack.com', methods: ['GET'], paths: ['/files-pri/*'] },
+    ],
   },
   {
     key: APP_KEY,
@@ -28,6 +31,7 @@ const KEY_REQUESTS = [
 const BOT_SCOPES = [
   'app_mentions:read', 'chat:write', 'im:history', 'channels:history',
   'groups:history', 'channels:read', 'groups:read', 'users:read', 'reactions:write', 'files:write',
+  'files:read',
 ]
 const BOT_EVENTS = ['app_mention', 'message.im', 'message.channels', 'message.groups']
 // What the bridge needs from its Slack app (SlackApp.jsx checks and adds these).
@@ -325,7 +329,10 @@ export default function App({ token }) {
           }),
         })
         const body = await res.json().catch(() => ({}))
-        next[request.key] = res.ok ? body.status : 'error'
+        // An allowed key asked for a site it lacks (image downloads) waits on
+        // that ask alone; the key keeps working everywhere it already did.
+        const widening = body.status === 'granted' && body.sites_not_allowed?.length
+        next[request.key] = !res.ok ? 'error' : widening ? `sites-${body.sites_request}` : body.status
       } catch {
         next[request.key] = 'error'
       }
@@ -348,7 +355,13 @@ export default function App({ token }) {
   let stateName = status?.state || 'offline'
   if (!fresh) stateName = 'offline'
   const view = STATES[stateName] || STATES.offline
-  const keysReady = KEY_REQUESTS.every((r) => keys[r.key] === 'granted') || stateName === 'connected'
+  const widening = (value) => typeof value === 'string' && value.startsWith('sites-')
+  // A declined site is settled: asking again only gets the same refusal, so
+  // it counts as ready and the owner changes it in Settings › Keys.
+  const imagesDeclined = (value) => value === 'sites-denied'
+  const imagesWaiting = KEY_REQUESTS.some((r) => widening(keys[r.key]) && !imagesDeclined(keys[r.key]))
+  const keysReady = (KEY_REQUESTS.every((r) => keys[r.key] === 'granted' || imagesDeclined(keys[r.key]))
+    || stateName === 'connected') && !imagesWaiting
   const activity = status?.activity || []
 
   let sub = 'Möbius checks for the connection every minute.'
@@ -368,6 +381,9 @@ export default function App({ token }) {
     if (value === 'denied') return <span className="sb-badge bad">Declined</span>
     if (value === 'paused') return <span className="sb-badge warn">Paused</span>
     if (value === 'error') return <span className="sb-badge bad">Couldn’t ask</span>
+    if (value === 'sites-pending') return <span className="sb-badge warn">Images: waiting for you</span>
+    if (value === 'sites-denied') return <span className="sb-badge bad">Images declined</span>
+    if (widening(value)) return <span className="sb-badge warn">Images: not allowed yet</span>
     return <span className="sb-badge">Not added</span>
   }
 
@@ -446,19 +462,31 @@ export default function App({ token }) {
               <div className="sb-row-main">
                 <div className="sb-row-title">{r.label}</div>
                 <div className="sb-row-hint">{r.hint}</div>
+                {imagesDeclined(keys[r.key]) ? (
+                  <div className="sb-row-hint">
+                    You declined image downloads for this token, so the bot tells people it couldn’t
+                    open their images. To allow them, open Settings › Keys.
+                  </div>
+                ) : widening(keys[r.key]) && (
+                  <div className="sb-row-hint">
+                    To see images people send the bot, allow this token on files.slack.com. Until then,
+                    the bot answers their text and tells them it couldn’t open the image.
+                  </div>
+                )}
               </div>
-              {badge(stateName === 'connected' ? 'granted' : keys[r.key])}
+              {badge(widening(keys[r.key]) || stateName !== 'connected' ? keys[r.key] : 'granted')}
             </div>
           ))}
           {!keysReady && (
             <div className="sb-actions">
               <button type="button" className="sb-btn" onClick={askForKeys} disabled={asking}>
-                <Key width={18} height={18} />{asking ? 'Asking…' : 'Add Slack tokens'}
+                <Key width={18} height={18} />{asking ? 'Asking…' : imagesWaiting ? 'Allow image downloads' : 'Add Slack tokens'}
               </button>
             </div>
           )}
           <p className="sb-note">
-            Tokens go into your key vault and are only ever sent to slack.com. This app never sees them.
+            Tokens go into your key vault and are only ever sent to Slack: slack.com, and files.slack.com
+            to download the images people send the bot. This app never sees them.
           </p>
         </section>
 

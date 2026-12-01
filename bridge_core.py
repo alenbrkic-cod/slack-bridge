@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, time as clock, timedelta
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # One Slack markdown block payload holds at most 12,000 characters in total.
@@ -166,6 +167,7 @@ class Incoming:
   ts: str
   thread_ts: str  # the thread root: the message's own ts when it starts one
   mentioned: bool
+  files: tuple = ()  # what Slack says was attached: ({"id", "name", "mimetype", "size", "url"}, ...)
 
   @property
   def scope(self) -> str:
@@ -216,7 +218,90 @@ def parse_event(payload: dict, bot_user: str) -> Incoming | None:
     ts=ts,
     thread_ts=event.get("thread_ts") or ts,
     mentioned=mentioned,
+    files=attached_files(event),
   )
+
+
+# Images someone attaches in Slack go to the agent with their message, as
+# files in its Möbius chat. Other kinds of file are named, not passed on.
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+MAX_IMAGES_PER_MESSAGE = 5
+MAX_IMAGE_BYTES = 20 * 2**20
+SLACK_FILES_HOST = "files.slack.com"
+
+
+def file_entry(item) -> dict | None:
+  """What the bridge keeps of one Slack file object (from an event or from
+  ``files.info``), or None when it isn't one."""
+  if not isinstance(item, dict) or not item.get("id"):
+    return None
+  return {
+    "id": item["id"],
+    "name": str(item.get("name") or item.get("title") or "file")[:200],
+    "mimetype": str(item.get("mimetype") or "").lower(),
+    "size": item.get("size") if isinstance(item.get("size"), int) else 0,
+    "url": item.get("url_private_download") or item.get("url_private") or "",
+  }
+
+
+def attached_files(event: dict) -> tuple:
+  """The files a message event carries, as much as Slack told us about them.
+
+  A file Slack sends with ``file_access: check_file_info`` (Slack Connect)
+  carries only its id: no name, type, size or address. ``needs_lookup``
+  picks those out, and the bridge asks ``files.info`` for them before
+  choosing which to pass on."""
+  return tuple(f for f in map(file_entry, event.get("files") or []) if f)
+
+
+def needs_lookup(item: dict) -> bool:
+  """A file Slack sent without an address: its details come from files.info."""
+  return not item.get("url")
+
+
+def images_to_fetch(files) -> tuple[list, list[str]]:
+  """Pick the attached images to pass on, and name every file that isn't,
+  with why, so the agent can tell the sender."""
+  chosen, skipped = [], []
+  for item in files:
+    name = item.get("name") or "file"
+    if item.get("mimetype") not in IMAGE_TYPES:
+      skipped.append(f"{name} (only images are passed on)")
+    elif (item.get("size") or 0) > MAX_IMAGE_BYTES:
+      skipped.append(f"{name} (over {MAX_IMAGE_BYTES // 2**20} MB)")
+    elif len(chosen) >= MAX_IMAGES_PER_MESSAGE:
+      skipped.append(f"{name} (only {MAX_IMAGES_PER_MESSAGE} images a message)")
+    else:
+      chosen.append(item)
+  return chosen, skipped
+
+
+def slack_file_path(url: str) -> str | None:
+  """The path (and query) of a private Slack file address, or None for any
+  address that isn't on Slack's file host: the bot token goes nowhere else."""
+  try:
+    parts = urlsplit(url or "")
+  except ValueError:
+    return None
+  if parts.scheme != "https" or parts.hostname != SLACK_FILES_HOST or parts.port or parts.username:
+    return None
+  if not parts.path.startswith("/files-pri/"):
+    return None
+  return parts.path + (f"?{parts.query}" if parts.query else "")
+
+
+def image_note(attached: int, skipped: list[str]) -> str:
+  """What the agent is told about the files that came with a message."""
+  note = ""
+  if attached:
+    which = "an image" if attached == 1 else f"{attached} images"
+    note += (f"\n\n(They attached {which} in Slack; "
+             f"{'it is' if attached == 1 else 'they are'} attached to this message. "
+             "Look at the attached file before answering.)")
+  if skipped:
+    note += ("\n\n(Attached in Slack but not passed on to you: " + "; ".join(skipped)
+             + ". Tell them if it matters for the answer.)")
+  return note
 
 
 def wants_turn(msg: Incoming, known_thread: bool) -> bool:
