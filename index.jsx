@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
-  CheckCircleFilled, Copy, ExclamationMarkCircle, Key, Reload, Chat,
+  CheckCircleFilled, Copy, ExclamationMarkCircle, Key, Reload, Chat, Calendar,
 } from '@openai/apps-sdk-ui/components/Icon'
 import { People, PEOPLE_CSS, usePeople } from './People.jsx'
+import { SlackApp, SLACK_APP_CSS } from './SlackApp.jsx'
+import { Channels, CHANNELS_CSS, useChannels } from './Channels.jsx'
+import { Approvals, APPROVALS_CSS, useApprovals } from './Approvals.jsx'
 
 const BOT_KEY = 'slack-bot-token'
 const APP_KEY = 'slack-app-token'
@@ -24,10 +27,21 @@ const KEY_REQUESTS = [
 ]
 const BOT_SCOPES = [
   'app_mentions:read', 'chat:write', 'im:history', 'channels:history',
-  'groups:history', 'channels:read', 'groups:read', 'users:read', 'reactions:write',
+  'groups:history', 'channels:read', 'groups:read', 'users:read', 'reactions:write', 'files:write',
 ]
 const BOT_EVENTS = ['app_mention', 'message.im', 'message.channels', 'message.groups']
+// What the bridge needs from its Slack app (SlackApp.jsx checks and adds these).
+const NEEDS = { scopes: BOT_SCOPES, events: BOT_EVENTS }
 const STALE_SECONDS = 180
+// The bridge job writes schedules.json (it alone adds and runs schedules);
+// this window writes only schedule-owner.json, the owner's pauses, deletions and
+// the schedules given full access (every other schedule runs with the web only).
+const SCHEDULES = 'schedules.json'
+const SCHEDULE_OWNER = 'schedule-owner.json'
+const LAST_RUN = {
+  posted: 'Posted', skipped: 'Skipped (nothing to post)', failed: 'Didn’t post',
+  stopped: 'Stopped before posting', waiting: 'Waiting',
+}
 
 const STATES = {
   connected: { tone: 'ok', title: 'Connected to Slack' },
@@ -60,6 +74,8 @@ const CSS = `
   .sb-version { color: var(--muted); font-size: 12.5px; margin: 6px 0 0; }
   .sb-card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px; }
   .sb-card h2 { font-size: 15px; margin: 0 0 12px; font-weight: 650; }
+  .sb-warn { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+  .sb-warn h2 { display: flex; align-items: center; gap: 8px; color: var(--warning-text); }
   .sb-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
   .sb-row:first-of-type { border-top: 0; }
   .sb-row-main { flex: 1; min-width: 0; }
@@ -90,6 +106,21 @@ const CSS = `
   .sb-link { border: 0; background: none; color: var(--accent-text); font: inherit; font-size: 13px;
     cursor: pointer; padding: 6px 0; min-height: 44px; display: inline-flex; align-items: center; gap: 4px; }
   .sb-note { font-size: 13px; color: var(--muted); line-height: 1.5; margin: 12px 0 0; }
+  .sb-sched { padding: 12px 0; border-top: 1px solid var(--border); }
+  .sb-sched:first-of-type { border-top: 0; }
+  .sb-sched-head { display: flex; gap: 12px; align-items: flex-start; }
+  .sb-sched-head > svg { flex: none; margin-top: 2px; color: var(--muted); }
+  .sb-sched details { margin-top: 6px; font-size: 13px; color: var(--muted); }
+  .sb-sched summary { cursor: pointer; min-height: 32px; display: flex; align-items: center; }
+  .sb-sched pre { white-space: pre-wrap; font: inherit; margin: 4px 0 0; color: var(--text);
+    background: var(--surface-2); border-radius: 8px; padding: 8px 10px; }
+  .sb-sched-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .sb-small { min-height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--border);
+    background: transparent; color: var(--text); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; }
+  .sb-small.danger { color: var(--danger-text); }
+  .sb-small:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .sb-small:disabled { opacity: .5; cursor: default; }
   @media (prefers-reduced-motion: reduce) { .sb-orb.busy::before { animation: none; opacity: .4; } }
 `
 
@@ -127,6 +158,131 @@ function CopyList({ items }) {
   )
 }
 
+function openChat(chatId) {
+  window.parent.postMessage({ type: 'moebius:open-chat', chatId }, '*')
+}
+
+function useSchedules() {
+  const [list, setList] = useState([])
+  const [choices, setChoices] = useState({ paused: [], deleted: [], full: [] })
+  const [error, setError] = useState('')
+  const reload = useCallback(async () => {
+    try {
+      const [saved, owner] = await Promise.all([
+        window.mobius.storage.get(SCHEDULES), window.mobius.storage.get(SCHEDULE_OWNER),
+      ])
+      setList(Array.isArray(saved?.schedules) ? saved.schedules : [])
+      setChoices({ paused: owner?.paused || [], deleted: owner?.deleted || [], full: owner?.full || [] })
+      setError('')
+    } catch {
+      setError('Couldn’t read the schedules. They will reload shortly.')
+    }
+  }, [])
+  const save = useCallback(async (next) => {
+    try {
+      await window.mobius.storage.set(SCHEDULE_OWNER, next)
+      setChoices(next)
+      setError('')
+    } catch {
+      setError('Couldn’t save that change. Try again.')
+    }
+  }, [])
+  return { list, choices, error, reload, save }
+}
+
+function Schedules({ state }) {
+  const { list, choices, error, save } = state
+  const [confirming, setConfirming] = useState('')
+  const shown = list.filter((s) => !choices.deleted.includes(s.id))
+  const toggle = (id) => {
+    const paused = choices.paused.includes(id)
+      ? choices.paused.filter((x) => x !== id) : [...choices.paused, id]
+    save({ ...choices, paused })
+  }
+  const remove = (id) => {
+    setConfirming('')
+    save({
+      ...choices, paused: choices.paused.filter((x) => x !== id),
+      full: choices.full.filter((x) => x !== id), deleted: [...choices.deleted, id],
+    })
+  }
+  const setFull = (id, on) => {
+    setConfirming('')
+    save({ ...choices, full: on ? [...choices.full.filter((x) => x !== id), id] : choices.full.filter((x) => x !== id) })
+  }
+  return (
+    <>
+      {shown.length === 0 && (
+        <p className="sb-empty">
+          None yet. Anyone you allow can ask the bot, for example “every morning at 9, post
+          what’s new in AI here”, and it appears here.
+        </p>
+      )}
+      {shown.map((s) => {
+        const paused = choices.paused.includes(s.id)
+        const full = choices.full.includes(s.id)
+        const last = s.last
+        return (
+          <div className="sb-sched" key={s.id}>
+            <div className="sb-sched-head">
+              <Calendar width={20} height={20} aria-hidden="true" />
+              <div className="sb-row-main">
+                <div className="sb-row-title">{s.title}</div>
+                <div className="sb-row-hint">
+                  {s.when} · {s.where} · set up by {s.created_by?.name || 'someone'}{s.asked_in && s.asked_in !== s.channel ? ` from ${s.asked_where || 'elsewhere'}` : ''}
+                </div>
+                <div className="sb-row-hint">
+                  {full ? 'Full access: runs as you, with everything your agent can reach'
+                    : 'Web only: searches the web and opens public pages'}
+                </div>
+                <div className="sb-row-hint">
+                  {s.running ? 'Writing a post now…'
+                    : last ? `${LAST_RUN[last.outcome] || last.outcome} ${ago(last.at)}${last.detail ? `: ${last.detail}` : ''}`
+                      : 'Hasn’t posted yet'}
+                </div>
+              </div>
+              {paused ? <span className="sb-badge warn">Paused</span> : <span className="sb-badge ok">On</span>}
+            </div>
+            <details>
+              <summary>Instructions</summary>
+              <pre>{s.instructions}</pre>
+            </details>
+            <div className="sb-sched-actions">
+              <button type="button" className="sb-small" onClick={() => toggle(s.id)}>
+                {paused ? 'Resume' : 'Pause'}
+              </button>
+              {full ? (
+                <button type="button" className="sb-small" onClick={() => setFull(s.id, false)}>Back to web only</button>
+              ) : confirming === `full:${s.id}` ? (
+                <>
+                  <button type="button" className="sb-small" onClick={() => setFull(s.id, true)}>Yes, run it as me</button>
+                  <button type="button" className="sb-small" onClick={() => setConfirming('')}>Keep web only</button>
+                </>
+              ) : (
+                <button type="button" className="sb-small" onClick={() => setConfirming(`full:${s.id}`)}>Give full access</button>
+              )}
+              {confirming === s.id ? (
+                <>
+                  <button type="button" className="sb-small danger" onClick={() => remove(s.id)}>Delete for good</button>
+                  <button type="button" className="sb-small" onClick={() => setConfirming('')}>Keep it</button>
+                </>
+              ) : (
+                <button type="button" className="sb-small danger" onClick={() => setConfirming(s.id)}>Delete</button>
+              )}
+              {last?.chat_id && (
+                <button type="button" className="sb-link" onClick={() => openChat(last.chat_id)}>
+                  <Chat width={16} height={16} />Last run
+                </button>
+              )}
+            </div>
+          </div>
+        )
+      })}
+      {error && <p className="sbp-error" role="alert">{error}</p>}
+    </>
+  )
+}
+
 export default function App({ token }) {
   const [status, setStatus] = useState(null)
   const [keys, setKeys] = useState({})
@@ -134,6 +290,12 @@ export default function App({ token }) {
   const [error, setError] = useState('')
   const people = usePeople()
   const reloadPeople = people.reload
+  const schedules = useSchedules()
+  const reloadSchedules = schedules.reload
+  const channels = useChannels()
+  const reloadChannels = channels.reload
+  const approvals = useApprovals()
+  const reloadApprovals = approvals.reload
 
   const load = useCallback(async () => {
     try {
@@ -144,7 +306,10 @@ export default function App({ token }) {
       setError('Couldn’t read the bridge status. It will retry.')
     }
     reloadPeople()
-  }, [reloadPeople])
+    reloadSchedules()
+    reloadChannels()
+    reloadApprovals()
+  }, [reloadPeople, reloadSchedules, reloadChannels, reloadApprovals])
 
   const askForKeys = useCallback(async () => {
     setAsking(true)
@@ -208,7 +373,7 @@ export default function App({ token }) {
 
   return (
     <div className="sb-root">
-      <style>{CSS + PEOPLE_CSS}</style>
+      <style>{CSS + PEOPLE_CSS + SLACK_APP_CSS + CHANNELS_CSS + APPROVALS_CSS}</style>
       <div className="sb-wrap">
         <section className={`sb-hero tone-${view.tone}`} aria-live="polite">
           <div className={`sb-orb ${view.tone === 'busy' ? 'busy' : ''}`} aria-hidden="true" />
@@ -221,13 +386,54 @@ export default function App({ token }) {
 
         {error && <p className="sb-note" role="alert">{error}</p>}
 
+        {fresh && status?.confinement === 'unavailable' && (
+          <section className="sb-card sb-warn" role="status">
+            <h2><ExclamationMarkCircle width={18} height={18} aria-hidden="true" />Update Möbius to use the limited levels</h2>
+            <p className="sb-sub">
+              This Möbius can’t keep a chat to web access yet. Until it’s updated, the bot turns away
+              people at the default level and Ask first, reading along doesn’t look, and only
+              schedules you gave full access post. Full people work as usual.
+            </p>
+          </section>
+        )}
+
+        <Approvals state={approvals} />
+
+        <section className="sb-card">
+          <h2>Scheduled posts</h2>
+          <p className="sb-sub" style={{ marginBottom: 8 }}>
+            People you allow can ask the bot to post on a schedule. Each post is written fresh by
+            your Möbius on your AI plan and goes to the channel where it was asked for, or to another
+            channel the bot is in that the person asking belongs to. Every schedule can only search
+            the web until you give it full access below. It waits while the person who set it up
+            can’t use the bot. You get a notification when one is added or fails.
+          </p>
+          <Schedules state={schedules} />
+        </section>
+
+        <section className="sb-card">
+          <h2>Channels</h2>
+          <p className="sb-sub" style={{ marginBottom: 8 }}>
+            When someone asks in a channel, the bot first reads the thread and the last few messages
+            there, plus the notes it keeps for that channel. Switch a channel on to let it <b>read
+            along</b>: every half hour at most, when there’s new talk from people who can use it, it
+            takes a look on your AI plan and offers help in a thread only when it’s clearly useful,
+            at most {channels.limits.offers_per_day || 3} times a channel a day. It can only search
+            the web while reading along.
+          </p>
+          <Channels state={channels} />
+        </section>
+
         <section className="sb-card">
           <h2>Who can use it</h2>
           <p className="sb-sub" style={{ marginBottom: 12 }}>
-            Anyone who tries the bot in Slack shows up here as a request. Allowed people can
-            use it from any channel or by direct message, and each request runs as you with
-            full access to this Möbius. Everyone else gets no answer; their message just
-            shows ⏳ until you decide.
+            <b>By default</b>, everyone who can use the bot gets web research and pull-request
+            reviews through Review Bot, and nothing else: Möbius keeps their chats away from your
+            files, apps, chats, keys and settings. Raise people below: <b>Ask first</b> lets them ask
+            you to approve a specific task, which then runs once with full access. <b>Full</b> runs
+            as you, with full access to this Möbius. Tap a raised level again to put someone back
+            to the default. Anyone else who tries the bot shows up here as a request; their
+            message just shows ⏳ until you decide.
           </p>
           <People state={people} />
         </section>
@@ -268,8 +474,10 @@ export default function App({ token }) {
             </li>
             <li><b>App Home</b>: turn on the Messages tab and allow people to send messages to the app.</li>
             <li><b>Reinstall</b> the app to the workspace, then copy the Bot User OAuth Token.</li>
-            <li>In Slack, <b>invite the bot</b> to the channels where you want to use it: <span className="sb-chip">/invite @Möbius</span>. Only people you allow above get answers there.</li>
+            <li>In Slack, <b>invite the bot</b> to the channels where you want to use it: <span className="sb-chip">/invite @Möbius</span>. Only people with access above get answers there.</li>
           </ol>
+          <SlackApp token={token} needs={NEEDS}
+            botReady={stateName === 'connected' || keys[BOT_KEY] === 'granted'} />
         </section>
 
         <section className="sb-card">
@@ -288,7 +496,7 @@ export default function App({ token }) {
               </div>
               {a.chat_id && (
                 <button type="button" className="sb-link"
-                  onClick={() => window.parent.postMessage({ type: 'moebius:open-chat', chatId: a.chat_id }, '*')}>
+                  onClick={() => openChat(a.chat_id)}>
                   <Chat width={16} height={16} />Open
                 </button>
               )}
