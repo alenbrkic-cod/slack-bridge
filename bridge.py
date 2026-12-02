@@ -1390,7 +1390,7 @@ class Bridge:
       "scope": key, "scope_label": f"{item.get('where') or 'Slack'} · ticket approved by {by}"[:120],
       "title": f"Ticket: {' '.join(item['action'].split())}"[:80],
       "system_prompt": core.system_prompt(self.api.app_id, core.FULL) + core.TICKET_PROMPT,
-      "owner_visible": True, "content": core.approved_ticket(item, by, uid), "cid": cid,
+      "owner_visible": True, "content": core.approved_ticket(item, by), "cid": cid,
     }, core.FULL)
     chat_id = started.get("chat_id")
     if not chat_id:
@@ -1533,7 +1533,7 @@ class Bridge:
     self.state.save()  # decided once, even if what follows fails
     try:
       if not item.get("fresh"):
-        await self.continue_thread(item["scope"], core.suggestion_verdict(item, click.verdict, by, uid),
+        await self.continue_thread(item["scope"], core.suggestion_verdict(item, click.verdict, by),
                                    first["cid"], first["since"])
       elif click.verdict == "approve":
         await self.run_ticket(item, by, uid, first["cid"], first["since"])
