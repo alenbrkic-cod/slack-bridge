@@ -105,7 +105,8 @@ def test_an_ask_first_request_waits_for_the_owner_and_runs_nothing_more(tmp_path
   ask(api, b)
   [start] = starts(api)
   assert start["agent_access"] == core.LIMITED_ACCESS and start["scope"].endswith(":ask")
-  assert "asked the Möbius owner" in thread_posts(api)[-1]
+  *_, note, card = thread_posts(api)
+  assert "asked the Möbius owner" in note and "mobius_approve" in card
   [push] = [p for p in api.pushes() if "needs your OK" in p["title"]]
   assert "Add Ana to the Review Bot reviewers list." in push["body"]
   published = [body for m, p, body in api.mobius if m == "PUT" and p.endswith("/approvals.json")][-1]

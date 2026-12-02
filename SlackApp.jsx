@@ -67,9 +67,11 @@ export function planUpdate(manifest, { scopes, events }) {
     scopes: scopes.filter((s) => !haveScopes.has(s)),
     events: events.filter((e) => !haveEvents.has(e)),
     socket: m.settings?.socket_mode_enabled !== true,
+    interactive: m.settings?.interactivity?.is_enabled !== true,
     messages: home.messages_tab_enabled !== true || home.messages_tab_read_only_enabled === true,
   }
   const needed = missing.scopes.length || missing.events.length || missing.socket || missing.messages
+    || missing.interactive
   if (!needed) return { missing, next: null }
   const oauth = m.oauth_config || {}
   const next = {
@@ -78,6 +80,8 @@ export function planUpdate(manifest, { scopes, events }) {
     settings: {
       ...(m.settings || {}),
       socket_mode_enabled: true,
+      // With Socket Mode, button presses arrive over the same connection: no request URL.
+      interactivity: { ...(m.settings?.interactivity || {}), is_enabled: true },
       event_subscriptions: { ...subs, bot_events: [...haveEvents, ...missing.events] },
     },
     features: {
@@ -144,6 +148,7 @@ async function askForConfigKey(token) {
 
 const LABEL = {
   socket: 'Socket Mode on',
+  interactive: 'Interactivity on, for the Approve and Decline buttons',
   messages: 'App Home Messages tab on, and people may send messages',
 }
 
@@ -211,6 +216,7 @@ export function SlackApp({ token, needs, botReady }) {
     ...needs.scopes.map((s) => ({ key: s, text: <>Permission <code>{s}</code></>, ok: !plan.missing.scopes.includes(s) })),
     ...needs.events.map((e) => ({ key: e, text: <>Event <code>{e}</code></>, ok: !plan.missing.events.includes(e) })),
     { key: 'socket', text: LABEL.socket, ok: !plan.missing.socket },
+    { key: 'interactive', text: LABEL.interactive, ok: !plan.missing.interactive },
     { key: 'messages', text: LABEL.messages, ok: !plan.missing.messages },
   ] : []
   const missingCount = items.filter((i) => !i.ok).length
