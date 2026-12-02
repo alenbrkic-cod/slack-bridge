@@ -130,7 +130,7 @@ def test_an_image_in_a_new_thread_is_attached_to_its_first_turn(tmp_path):
   chat_id = path.split("/")[3]
   assert api.uploads == [(chat_id, "shot.png")]
   assert body["attachments"] == [{"name": "shot.png", "size": len(PNG), "mime_type": "image/png"}]
-  assert body["content"].index("what is this?") < body["content"].index("They attached an image")
+  assert body["content"] == "what is this?"  # the attachment speaks for itself
   created = [b_ for m, p, b_ in api.mobius if p == "/api/app-chats"][0]
   assert created["title"] == "Slack: what is this?" and "content" not in created
   assert b.state.threads[next(iter(b.state.threads))]["chat_id"] == chat_id
@@ -236,7 +236,7 @@ def test_each_image_is_uploaded_on_its_own(tmp_path):
   assert [name for _, name in api.uploads] == ["a.png", "b.png"]
   [(_, body)] = api.sent()
   assert [a["name"] for a in body["attachments"]] == ["a.png", "b.png"]
-  assert "They attached 2 images" in body["content"]
+  assert body["content"] == "what is this?"
 
 
 def test_a_failed_upload_still_sends_the_text_and_says_so(tmp_path):
@@ -346,17 +346,17 @@ def test_a_document_is_attached_and_the_agent_is_told_where_to_open_it(tmp_path)
   assert api.downloads == ["/files-pri/T1-FD/download/report.pdf"]
   [(path, body)] = api.sent()
   assert body["attachments"] == [{"name": "report.pdf", "size": len(PNG), "mime_type": "application/pdf"}]
-  assert "They attached a document in Slack; it is attached" in body["content"]
-  assert "from its path in the file list" in body["content"]
+  assert body["content"] == "summarise this"
+  assert "from its path in the file list" in core.system_prompt("12", core.FULL)
 
 
-def test_images_and_documents_together_are_both_named(tmp_path):
+def test_images_and_documents_together_are_all_attached(tmp_path):
   api, b = make(tmp_path)
   dm(api, b, files=(image(), document(), document(fid="FX", name="q4.xlsx",
                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")))
   [(_, body)] = api.sent()
   assert [a["name"] for a in body["attachments"]] == ["shot.png", "report.pdf", "q4.xlsx"]
-  assert "They attached an image and 2 documents in Slack; they are attached" in body["content"]
+  assert body["content"] == "what is this?"
 
 
 def test_a_document_alone_starts_a_chat_titled_as_a_file(tmp_path):
