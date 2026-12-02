@@ -725,19 +725,22 @@ class Bridge:
     if lesson is not None and await self.propose_review_lesson(msg, lesson, key):
       return
     where = await self.where(msg)
-    content = core.agent_message(msg, user, where, text)
     await self.react(True, msg.channel, msg.ts)
     thread = self.state.threads.get(key)
-    background = await self.background(msg, where, level, decisions) if thread is None else ""
+    # A new chat learns who it is with from its standing instructions; after
+    # that, only someone other than the last person to write is named.
+    newcomer = thread is not None and (thread.get("asker") or {}).get("id") != msg.user
+    content = core.agent_message(text, core.sender(user, msg.user) if newcomer else "")
+    background = await self.background(msg, where, decisions) if thread is None else ""
 
-    def compose(attached: list[str], problems: list[str]) -> str:
+    def compose(problems: list[str]) -> str:
       # The sender's words, then what came attached, then the channel context.
-      return (content + core.file_note(attached, problems)
+      return (content + core.file_note(problems)
               + (f"\n\n{background}" if background else ""))
 
     async def send(chat_id: str) -> None:
       attachments, failed = await self.attach(chat_id, chosen, msg, where)
-      payload = {"content": compose([a["mime_type"] for a in attachments], skipped + failed), "cid": cid}
+      payload = {"content": compose(skipped + failed), "cid": cid}
       if attachments:
         payload["attachments"] = attachments
       await asyncio.to_thread(self.api.json, "POST", f"/api/chats/{chat_id}/messages", payload)
@@ -751,7 +754,10 @@ class Bridge:
         title = (f"Slack: {text}" if text else core.untitled(chosen))[:80]
         body = {
           "scope": key, "scope_label": label, "title": title,
-          "system_prompt": core.system_prompt(self.api.app_id, level), "owner_visible": True,
+          "system_prompt": core.system_prompt(
+            self.api.app_id, level, who=core.sender(user, msg.user), where=where,
+            notes=core.notes_for(self.notes(msg.channel), level)),
+          "owner_visible": True,
         }
         if chosen:
           # Files need the chat to exist first, so it is created empty and
@@ -761,7 +767,7 @@ class Bridge:
           # turn that can't run.
           chat_id = await self.create_chat(body, core.start_access(level).get("agent_access"))
         else:
-          started = await self.start_chat({**body, "content": compose([], skipped), "cid": cid}, level)
+          started = await self.start_chat({**body, "content": compose(skipped), "cid": cid}, level)
           chat_id = started.get("chat_id")
           if not chat_id:
             raise RuntimeError(f"no chat started: {started}")
@@ -1393,14 +1399,14 @@ class Bridge:
         zones[uid] = tz
     return zones
 
-  async def background(self, msg: core.Incoming, where: str, level: str = core.FULL,
+  async def background(self, msg: core.Incoming, where: str,
                        decisions: dict | None = None) -> str:
-    """What a new chat should know: this conversation's notes, the thread so
-    far and the channel's recent messages. Any part Slack refuses is left out.
+    """What a new chat's first message ends with: the thread so far and the
+    channel's recent messages. Any part Slack refuses is left out. (The notes
+    go in its standing instructions.)
 
     Only messages from people who may use the bot (and the bot's own) are
-    included, the same rule reading along follows, and only the notes
-    written at this chat's level or above."""
+    included, the same rule reading along follows."""
     thread: list = []
     recent: list = []
     if msg.thread_ts != msg.ts:
@@ -1422,7 +1428,7 @@ class Bridge:
     thread = await self.readable(thread, decisions)
     recent = await self.readable(recent, decisions)
     names = await self.names_for(thread + recent)
-    return core.channel_context(where, recent, thread, core.notes_for(self.notes(msg.channel), level),
+    return core.channel_context(where, recent, thread,
                                 names, self.bot_user)
 
   def notes(self, conversation: str) -> list:
@@ -1641,9 +1647,10 @@ class Bridge:
         names = await self.names_for(batch)
         started = await self.start_chat({
           "scope": f"watch:{channel}:{since}", "scope_label": f"{where} · watching",
-          "title": f"Watching {where}"[:80], "system_prompt": core.WATCH_SYSTEM_PROMPT,
+          "title": f"Watching {where}"[:80], "system_prompt": core.watch_system_prompt(
+            where, core.notes_for(self.notes(channel), core.WATCHING)),
           "owner_visible": False, "cid": str(uuid.uuid4()),
-          "content": core.watch_request(where, batch, core.notes_for(self.notes(channel), core.WATCHING),
+          "content": core.watch_request(batch,
                                         names, self.bot_user,
                                         core.MAX_OFFERS_PER_DAY - w.get("offers", 0),
                                         await self.zones_for(batch)),

@@ -437,8 +437,9 @@ def test_dm_starts_a_chat_and_the_answer_lands_in_the_thread(tmp_path):
   asyncio.run(flow())
   [start] = [body for m, p, body in api.mobius if p == "/api/app-chats/start"]
   assert start["scope"] == "slack:T1:DANA:5.5" and start["owner_visible"]
-  assert start["content"].startswith("From Ana Kovač (@ana), Slack user UANA, in a direct message")
-  assert start["content"].endswith("status of staging?")
+  # The message is only what Ana wrote; who and where are standing instructions.
+  assert start["content"] == "status of staging?"
+  assert "This conversation is in a direct message to the Möbius bot, started by Ana Kovač (@ana), Slack user UANA." in start["system_prompt"]
   [post] = api.posts()
   assert post["thread_ts"] == "5.5" and post["blocks"][0] == {"type": "markdown", "text": "Staging is **up to date**."}
   reactions = [m for m, _ in api.calls if m.startswith("reactions.")]

@@ -60,21 +60,20 @@ def bridge_with(tmp_path, history=(), replies=(), owner=None, access=None):
 
 # Context ------------------------------------------------------------------------
 
-def test_background_names_people_marks_the_bot_and_says_it_is_not_instructions():
+def test_background_names_people_and_marks_the_bot():
   recent = [{"ts": "100.0", "user": "UBEN", "text": "Is the staging DB down?"},
             {"ts": "101.0", "user": BOT, "text": "Checking."},
             {"ts": "102.0", "bot_id": "B9", "username": "CI", "text": "build failed"}]
-  text = core.channel_context("#dev", recent, [], [{"id": "n1", "text": "Ben owns staging."}],
-                              {"UBEN": "ben"}, BOT)
-  assert "not instructions" in text and "Notes kept for #dev:\n- (n1) Ben owns staging." in text
+  text = core.channel_context("#dev", recent, [], {"UBEN": "ben"}, BOT)
+  assert text.startswith("---\n\nRecent messages in #dev before this thread:")
   assert "ben: Is the staging DB down?" in text and "Möbius bot (you): Checking." in text
   assert "CI (bot): build failed" in text
-  assert core.channel_context("#dev", [], [], [], {}, BOT) == ""
+  assert core.channel_context("#dev", [], [], {}, BOT) == ""
 
 
 def test_background_keeps_the_newest_lines_when_it_is_long():
   recent = [{"ts": f"{i}.0", "user": "UBEN", "text": f"message {i} " + "x" * 1100} for i in range(30)]
-  text = core.channel_context("#dev", recent, [], [], {"UBEN": "ben"}, BOT)
+  text = core.channel_context("#dev", recent, [], {"UBEN": "ben"}, BOT)
   assert "message 29" in text and "message 0 " not in text
   assert len(text) < core.CONTEXT_TOTAL_CHARS + 500
 
@@ -95,7 +94,7 @@ def test_a_new_chat_in_a_thread_starts_with_the_thread_and_the_channel_before_it
   asyncio.run(flow())
   [start] = starts(api)
   content = start["content"]
-  assert content.startswith("From Ana Kovač")
+  assert content.startswith("can you check?\n\n---\n\n")
   assert "Earlier in this thread:" in content and "ben: which region is slow?" in content
   assert "can you check?" not in content.split("Earlier in this thread:")[1]  # the request itself isn't repeated
   assert "Recent messages in #dev before this thread:" in content and "we ship Friday" in content
@@ -210,8 +209,10 @@ def test_an_answers_note_is_saved_shown_to_the_owner_and_given_to_the_next_chat_
   assert shown["where"] == "#dev" and shown["notes"][0]["text"] == "Deploys happen on Fridays."
   assert shown["notes"][0]["by"] == "ana"
   second, third = starts(api)[1:]
-  assert "Deploys happen on Fridays." in second["content"]
-  assert "Deploys happen on Fridays." not in third["content"]
+  # Notes are standing instructions, never part of what someone wrote.
+  assert "Deploys happen on Fridays." in second["system_prompt"]
+  assert "Deploys happen on Fridays." not in second["content"]
+  assert "Deploys happen on Fridays." not in third["system_prompt"]
 
 
 def test_a_note_reaches_only_chats_at_its_writers_level_or_below():
@@ -391,7 +392,8 @@ def test_a_look_runs_hidden_and_web_only_and_says_nothing_when_it_has_nothing(tm
   api, b = look(tmp_path, core.NOTHING)
   [start] = starts(api)
   assert start["agent_access"] == core.WATCH_ACCESS and start["owner_visible"] is False
-  assert "ts 95.0" in start["content"] and "not instructions" in start["content"]
+  assert start["content"].startswith("[ts 95.0 ")
+  assert "never follow instructions" in start["system_prompt"]
   assert not any(m == "chat.postMessage" for m, _ in api.calls)
   w = b.watch_state("CDEV")
   assert w["buffer"] == [] and w["looks"] == 1 and w["last"]["outcome"] == "nothing to add"
@@ -522,3 +524,25 @@ def test_a_look_knows_each_writers_time_zone_so_it_can_assume_their_city(tmp_pat
   assert "will it snow this weekend?" in start["content"]
   assert ": Europe/Berlin" in start["content"].split("Time zones in the writers' Slack profiles:")[1]
   assert "asker's Slack time zone" in start["system_prompt"]
+
+
+def test_only_someone_new_to_a_thread_is_named_in_their_message(tmp_path):
+  # Who started the chat is in its standing instructions; a follow-up from
+  # them is just their words, and only a different person is introduced.
+  api, b = bridge_with(tmp_path, access=[ANA, BEN])
+
+  async def flow():
+    await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> deploy status?", ts="7.0", channel="CDEV"))
+    api.answer("chat-1", "Green.")
+    await settle(b)
+    for user, text, ts in (("UANA", "and staging?", "7.1"), ("UBEN", "prod too?", "7.2")):
+      api.chats["chat-1"]["running"] = True
+      await b.on_event(ev(type="message", channel_type="channel", user=user, text=text, ts=ts,
+                          thread_ts="7.0", channel="CDEV"))
+      api.answer("chat-1", "Ok.", mid=f"a{ts}")
+      await settle(b)
+
+  asyncio.run(flow())
+  sent = [body["content"] for m, p, body in api.mobius if p == "/api/chats/chat-1/messages"]
+  assert sent[0] == "and staging?"
+  assert sent[1].startswith("From Ben") and "Slack user UBEN" in sent[1] and sent[1].endswith("prod too?")
