@@ -1,5 +1,8 @@
 # Slack Bridge
 
+> **Moved:** Slack Bridge now lives at [mobius-agent/slack-bridge](https://github.com/mobius-agent/slack-bridge). Installed copies follow the move on their next update.
+
+
 Use your Möbius from Slack. @mention the bot in a channel or send it a direct
 message. The Möbius agent works on your server and answers in the Slack thread.
 Replies in that thread continue the same conversation.
