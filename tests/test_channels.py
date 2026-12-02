@@ -15,7 +15,7 @@ import bridge_core as core  # noqa: E402
 from test_bridge import BOT, MEMBER, ev, fast, make, settle  # noqa: E402,F401
 
 ANA = {"id": "UANA", "name": "Ana Kovač", "level": "full"}
-BEN = {"id": "UBEN", "team_id": "T1", "profile": {"display_name": "ben", "real_name": "Ben"}}
+BEN = {"id": "UBEN", "team_id": "T9", "profile": {"display_name": "ben", "real_name": "Ben"}}   # another organisation: needs the owner's Allow
 
 
 def starts(api):
@@ -278,7 +278,7 @@ def test_top_level_messages_are_read_from_history_since_switch_on_by_people_with
   on = time.time() - 600
   history = [said(f"{on - 60:.6f}", text="before switch-on"),
              said(f"{on + 10:.6f}"),
-             said(f"{on + 20:.6f}", user="UBEN"),                      # no access (workspace off)
+             said(f"{on + 20:.6f}", user="UBEN"),                      # no access (another organisation)
              said(f"{on + 30:.6f}", text=f"<@{BOT}> help"),            # its own chat already
              said(f"{on + 40:.6f}", bot_id="B9", user=""),             # a bot
              said(f"{on + 50:.6f}", subtype="channel_join")]
@@ -522,3 +522,32 @@ def test_a_look_knows_each_writers_time_zone_so_it_can_assume_their_city(tmp_pat
   assert "will it snow this weekend?" in start["content"]
   assert ": Europe/Berlin" in start["content"].split("Time zones in the writers' Slack profiles:")[1]
   assert "asker's Slack time zone" in start["system_prompt"]
+
+
+# Tickets for action items read along ----------------------------------------------
+
+def ticket(ts="95.0", title="Fix the flaky login test", details="Ana asked for it by Friday."):
+  return f"```mobius-ticket\n{json.dumps({'reply_to': ts, 'title': title, 'details': details})}\n```"
+
+
+def test_a_ticket_must_answer_a_message_the_look_was_shown_and_is_capped():
+  many = ticket() + ticket(title="Two") + ticket(title="Three") + ticket(title="Four")
+  got = core.parse_tickets(many, {"95.0"})
+  assert [t["title"] for t in got] == ["Fix the flaky login test", "Two", "Three"]
+  assert core.parse_tickets(ticket("12.0"), {"95.0"}) == []
+  assert core.parse_tickets(ticket() + ticket(), {"95.0"}) == core.parse_tickets(ticket(), {"95.0"})
+  assert core.parse_tickets(ticket(), {"95.0"}, limit=0) == []
+  assert "mobius-ticket" in core.WATCH_SYSTEM_PROMPT
+
+
+def test_an_action_item_read_along_becomes_a_ticket_card_with_buttons(tmp_path):
+  api, b = look(tmp_path, core.NOTHING + "\n\n" + ticket())
+  [post] = [p for m, p in api.calls if m == "chat.postMessage"]
+  assert post["thread_ts"] == "94.0"
+  assert any(bl.get("type") == "actions" for bl in post["blocks"])
+  assert "Fix the flaky login test" in json.dumps(post["blocks"], ensure_ascii=False)
+  [item] = b.state.data["suggestions"].values()
+  assert item["fresh"] and item["status"] == "pending" and item["action"].startswith("Create a Kanban ticket")
+  w = b.watch_state("CDEV")
+  assert w["tickets"] == 1 and w["last"]["outcome"] == "suggested tickets"
+  assert w["offers"] == 0   # tickets don't use up the day's offers

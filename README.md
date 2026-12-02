@@ -65,25 +65,26 @@ their locked-down environment that chat's outbox as its only writable folder.
 
 ## Who can use it
 
-Only people the owner has allowed. Anyone else who @mentions or DMs the bot
-becomes an **access request** in the app window, and the owner gets one push
-notification per new person. The bot doesn't reply to them. Their message just
-gets a ⏳ reaction. The owner taps **Allow** or **Block**:
+Every full member of the bot's own Slack workspace, plus anyone the owner
+allows by name. Anyone else (someone from another organisation reaching the bot
+through a shared channel) who @mentions or DMs the bot becomes an **access
+request** in the app window, and the owner gets one push notification per new
+person. The bot doesn't reply to them. Their message just gets a ⏳ reaction.
+The owner taps **Allow** or **Block**:
 
 - Allowed people get a direct message from the bot saying they now have access,
   and can then use it from any channel or by DM, until blocked.
 - Blocked people get no reply and create no new requests, until allowed. The ⏳
   is removed.
-- Guests and other bots are always ignored. Until the owner allows someone,
-  nobody is answered, the owner included: try the bot once and allow yourself.
+- Guests and other bots are always ignored.
 
-**Everyone in the workspace** (a switch above the list, off unless turned on)
-lets every full member of the bot's own Slack workspace use it at **Limited**
-without asking, and with no notification. They appear under "Using it as
-workspace members", where the owner can raise someone to Full or block them.
-Guests, bots, blocked people and people from other organisations reaching the
-bot through a shared channel still need the owner's Allow. Turning the switch on
-also lets in colleagues already waiting, and they get the access message.
+**Everyone in the workspace** can use the bot: every full member of the bot's
+own Slack workspace gets **Limited** without asking, and with no notification.
+They appear under "Using it as workspace members", where the owner can raise
+someone to Full or block them. Guests, bots, blocked people and people from
+other organisations reaching the bot through a shared channel still need the
+owner's Allow. Colleagues who were still waiting from before are let in and get
+the access message.
 
 The owner's decisions, not channel membership, are the control: on
 standard Slack plans any workspace member can invite an installed app to their
@@ -114,6 +115,34 @@ Every allowed person has a level, switched next to their name:
 A Slack thread gets one chat per level. When someone's level changes, or
 people with different levels write in the same thread, each level continues in
 its own chat, so a Limited chat never sees a Full chat's history.
+
+## Approve and Decline in Slack
+
+- **Suggestions.** When a Full chat offers to do something that changes
+  things outside the chat (create a ticket, send a message, open a pull
+  request, deploy…), the agent suggests it instead of doing it. The bot posts
+  the action in the thread with **Approve** and **Decline** buttons. Approve
+  sends that exact action back to the chat, which does it and answers in the
+  thread. Decline tells the chat not to. A suggestion expires after 7 days.
+- **Tickets for action items.** When a message to a Full chat, or its thread,
+  holds something that could be an action item (a task, a bug, a follow-up, a
+  deadline), the agent suggests a Kanban ticket for it, even unasked. In
+  channels the bot reads along in, it suggests tickets for clear action items
+  too, at most 3 per look and 10 a day per channel, in that message's thread.
+  Approving one starts a separate full-access chat that creates the card and
+  answers in the thread; declining does nothing.
+- **Ask-first requests** are posted in their thread with the same buttons, as
+  well as under **Waiting for your OK** in the window. Whichever is used first
+  decides it. The thread, and the chat that carries it out, say who approved
+  it. A request expires after 24 hours and can't be decided after that.
+
+Only people you gave **Full** access can press them. They could ask the agent
+for the same thing themselves, so this gives them nothing new. Anyone else who
+presses one gets a note only they can see, and nothing happens. Each press is
+checked against who has access at that moment. Once a card is decided, its
+buttons are replaced by the outcome and who decided it.
+
+This needs **Interactivity** turned on in your Slack app (see **Setup**).
 
 ## Scheduled posts
 
@@ -147,7 +176,8 @@ owner gave full access, work on any Möbius.
 
 1. In your Slack app: turn on Socket Mode, create an app-level token with
    `connections:write`, add the bot scopes and events listed in the app window,
-   turn on the App Home Messages tab, and reinstall the app.
+   turn on the App Home Messages tab, turn on Interactivity (no request URL
+   is needed with Socket Mode), and reinstall the app.
 2. Open Slack Bridge in Möbius and tap **Add Slack tokens**. Paste the bot token
    (`xoxb-…`) and the app-level token (`xapp-…`) into the key vault prompts.
    The app itself never sees them.

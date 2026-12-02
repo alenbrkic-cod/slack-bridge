@@ -1,5 +1,5 @@
-"""Workspace access: with it on, every member of the bot's own workspace can
-use the bot at Limited without asking; the owner still raises or blocks people.
+"""Workspace access: every member of the bot's own workspace can use the bot
+at Limited without asking; the owner still raises or blocks people.
 
 Run: python3 -m pytest -q tests  (from the app folder)
 """
@@ -36,11 +36,11 @@ def workspace_bridge(tmp_path, access):
   return api, b
 
 
-def test_workspace_access_is_off_unless_the_owner_turned_it_on():
-  assert not core.workspace_open({})
-  assert not core.workspace_open(None)
-  assert not core.workspace_open({"workspace": "full"})  # never a way to hand out Full
-  assert core.workspace_open(OPEN)
+def test_every_member_of_the_bots_own_workspace_gets_limited_and_nobody_gets_full_by_it():
+  for access in ({}, None, {"workspace": "off"}, {"workspace": "full"}):
+    got = core.decide_access(COLLEAGUE, access, False, team="T1")
+    assert got.allowed and got.level == core.LIMITED and got.member
+  assert not core.decide_access(COLLEAGUE, {}, False, team="").allowed   # team unknown: nobody by it
 
 
 def test_a_colleague_gets_a_limited_chat_without_asking(tmp_path):
@@ -90,13 +90,13 @@ def test_named_people_keep_their_own_level(tmp_path):
   assert "members" not in published(api) or published(api)["members"] == []
 
 
-def test_turning_it_on_lets_in_colleagues_already_waiting(tmp_path):
+def test_colleagues_still_waiting_from_before_are_let_in(tmp_path):
   api, b = workspace_bridge(tmp_path, {"allowed": [], "blocked": []})
-  asyncio.run(b.on_event(ev(type="app_mention", user="UCOL", text=f"<@{BOT}> hi", ts="4.0", channel="CDEV")))
-  asyncio.run(b.on_event(ev(type="app_mention", user="UEXT", text=f"<@{BOT}> hi", ts="4.1", channel="CDEV")))
-  assert not said_anything(api) and len(published(api)["requests"]) == 2
+  b.state.data["requests"] = {
+    "UCOL": {"id": "UCOL", "team_id": "T1", "name": "Col League", "waiting": []},
+    "UEXT": {"id": "UEXT", "team_id": "T9", "name": "ext", "waiting": []},
+  }
 
-  api.access = OPEN
   asyncio.run(b.settle_requests())
   notices = [p for m, p in api.calls if m == "chat.postMessage"]
   assert notices == [{"channel": "UCOL", "text": core.ACCESS_GRANTED}]

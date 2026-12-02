@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, MinusCircle, UserLock, Users } from '@openai/apps-sdk-ui/components/Icon'
+import { Check, MinusCircle, UserLock } from '@openai/apps-sdk-ui/components/Icon'
 
 // Access is decided per person. The bridge job writes requests.json (people
 // who tried the bot); this window writes only access.json (the owner's
@@ -9,9 +9,9 @@ import { Check, MinusCircle, UserLock, Users } from '@openai/apps-sdk-ui/compone
 // web and Review Bot), "ask" (confined the same way, but may ask the owner to
 // approve one task at a time with full access) or "full" (runs as the owner). New people start
 // Limited; people allowed before levels existed have no level and keep Full.
-// With workspace access on ("workspace": "limited"), every member of the bot's
-// own workspace may use it at Limited without asking; the job lists who did
-// under "members" so the owner can raise them to Full or block them.
+// Every member of the bot's own workspace may use it at Limited without
+// asking; the job lists who did under "members" so the owner can raise them
+// to Full or block them.
 const ACCESS = 'access.json'
 const REQUESTS = 'requests.json'
 
@@ -53,11 +53,6 @@ export const PEOPLE_CSS = `
   .sbp-seg button:disabled { cursor: default; }
   .sbp-empty { display: flex; gap: 10px; align-items: flex-start; padding: 12px; border-radius: 12px;
     background: color-mix(in srgb, var(--warning) 10%, transparent); font-size: 14px; line-height: 1.45; }
-  .sbp-switch { display: flex; align-items: center; gap: 12px; padding: 12px; margin-bottom: 16px;
-    border: 1px solid var(--border); border-radius: 12px; }
-  .sbp-switch-icon { flex: none; color: var(--accent-text); }
-  .sbp-switch-text { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.4; color: var(--muted); }
-  .sbp-switch-text b { display: block; font-size: 14px; color: var(--text); font-weight: 600; }
   .sbp-toggle { flex: none; width: 52px; height: 44px; border: 0; padding: 0; background: transparent;
     cursor: pointer; display: grid; place-items: center; }
   .sbp-toggle .track { width: 44px; height: 26px; border-radius: 13px; background: var(--surface-2);
@@ -70,7 +65,6 @@ export const PEOPLE_CSS = `
   .sbp-toggle:disabled { cursor: default; opacity: .6; }
   .sbp-member .sbp-avatar { background: var(--surface-2); color: var(--text); }
   @media (prefers-reduced-motion: reduce) { .sbp-toggle .track, .sbp-toggle .knob { transition: none; } }
-  .sbp-quiet { font-size: 13.5px; color: var(--muted); margin: 4px 0 0; }
   .sbp-error { color: var(--danger-text); font-size: 13px; margin-top: 8px; }
   @media (max-width: 520px) { .sbp-person { flex-wrap: wrap; }
     .sbp-actions { width: 100%; justify-content: flex-end; flex-wrap: wrap; } }
@@ -97,7 +91,6 @@ function normalize(saved) {
   return {
     allowed: Array.isArray(allowed) ? allowed : [],
     blocked: Array.isArray(saved?.blocked) ? saved.blocked : [],
-    workspace: saved?.workspace === 'limited' ? 'limited' : 'off',
   }
 }
 
@@ -120,7 +113,7 @@ function entry(p, level) {
 }
 
 export function usePeople() {
-  const [access, setAccess] = useState({ allowed: [], blocked: [], workspace: 'off' })
+  const [access, setAccess] = useState({ allowed: [], blocked: [] })
   const [requests, setRequests] = useState([])
   const [members, setMembers] = useState([])
   const [busy, setBusy] = useState(false)
@@ -184,9 +177,7 @@ export function usePeople() {
     () => members.filter((m) => !decided.has(m.id)).sort((a, b) => (b.last_at || 0) - (a.last_at || 0)),
     [members, decided])
 
-  const setWorkspace = useCallback((on) => save({ ...access, workspace: on ? 'limited' : 'off' }), [access, save])
-
-  return { ...access, pending, using, decide, setLevel, setWorkspace, busy, reload, error }
+  return { ...access, pending, using, decide, setLevel, busy, reload, error }
 }
 
 function Row({ person, kind, children, meta }) {
@@ -203,8 +194,7 @@ function Row({ person, kind, children, meta }) {
 }
 
 export function People({ state }) {
-  const { allowed, blocked, pending, using, workspace, decide, setLevel, setWorkspace, busy, error } = state
-  const open = workspace === 'limited'
+  const { allowed, blocked, pending, using, decide, setLevel, busy, error } = state
   const handle = (p) => (p.handle ? `@${p.handle}` : p.id)
 
   const allowBtn = (p) => (
@@ -235,20 +225,6 @@ export function People({ state }) {
 
   return (
     <>
-      <div className="sbp-switch">
-        <Users className="sbp-switch-icon" width={22} height={22} aria-hidden="true" />
-        <div className="sbp-switch-text" id="sbp-workspace-label">
-          <b>Everyone in the workspace</b>
-          {open
-            ? 'On: every member can use the bot without asking. Guests and people from other organisations still need your Allow.'
-            : 'Off: only people you allow get answers.'}
-        </div>
-        <button type="button" role="switch" className="sbp-toggle" aria-checked={open}
-          aria-labelledby="sbp-workspace-label" disabled={busy} onClick={() => setWorkspace(!open)}>
-          <span className="track"><span className="knob" /></span>
-        </button>
-      </div>
-
       {pending.length > 0 && (
         <div className="sbp-group" aria-label="Access requests">
           <p className="sbp-label">Requests <span className="sbp-count">{pending.length}</span></p>
@@ -266,7 +242,7 @@ export function People({ state }) {
           <p className="sbp-label">Using it as workspace members</p>
           {using.map((m) => (
             <Row key={m.id} person={m} kind="member"
-              meta={`${handle(m)} · ${open ? 'default' : 'no access while workspace access is off'} · last ${ago(m.last_at)} in ${m.where || 'Slack'}`}>
+              meta={`${handle(m)} · default · last ${ago(m.last_at)} in ${m.where || 'Slack'}`}>
               {fullBtn(m)}{blockBtn(m)}
             </Row>
           ))}
@@ -276,12 +252,10 @@ export function People({ state }) {
       <div className="sbp-group" aria-label="Allowed people">
         <p className="sbp-label">People by name</p>
         {allowed.length === 0 ? (
-          pending.length === 0 && !open ? (
-            <div className="sbp-empty">
-              <UserLock width={20} height={20} aria-hidden="true" />
-              <span>Nobody can use the bot yet. @mention or DM it once in Slack yourself, and your request appears here to allow.</span>
-            </div>
-          ) : <p className="sbp-quiet">Nobody yet.</p>
+          <div className="sbp-empty">
+            <UserLock width={20} height={20} aria-hidden="true" />
+            <span>Everyone in your workspace can use the bot at the default level. Give someone Ask first or Full here once they’ve written to it.</span>
+          </div>
         ) : allowed.map((p) => (
           <Row key={p.id} person={p} kind="allowed" meta={`${handle(p)} · ${LEVEL_TEXT[levelOf(p)]}`}>
             <div className="sbp-seg" role="group" aria-label={`What ${p.name} can do`}>
