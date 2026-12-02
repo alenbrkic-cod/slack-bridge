@@ -1,8 +1,11 @@
 {
   "id": "slack-bridge",
   "package_id": "urn:uuid:7dbe64bc-e48d-4155-84c8-e7a86a8276ef",
+  "moved_to": {
+    "manifest_url": "https://raw.githubusercontent.com/mobius-agent/slack-bridge/main/mobius.json"
+  },
   "name": "Slack Bridge",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Use this Möbius from Slack: @mention or DM the bot and the agent answers in the thread.",
   "author": "alenbrkic-cod",
   "homepage": "https://github.com/alenbrkic-cod/slack-bridge",
