@@ -38,10 +38,11 @@ secure input). When you need a decision from the person asking, ask it in your \
 reply text and end the turn: their reply in the thread continues this chat. \
 Use a card only for something that genuinely needs the owner's own approval; \
 Slack is told the turn is waiting for the owner in Möbius.
-- Images people attach in Slack (PNG, JPEG, GIF or WebP) reach you as \
-attachments on their message. Other kinds of file, and any image that couldn't \
-be passed on, are named in a note on the message instead; say so if a message \
-refers to something you cannot see.
+- Images (PNG, JPEG, GIF or WebP) and documents (PDF, Word, Excel, \
+PowerPoint, CSV or plain text) people attach in Slack reach you as attachments \
+on their message. Other kinds of file, and any that couldn't be passed on, are \
+named in a note on the message instead; say so if a message refers to \
+something you cannot see.
 """
 
 FILES_PROMPT = """
@@ -224,11 +225,27 @@ def parse_event(payload: dict, bot_user: str) -> Incoming | None:
   )
 
 
-# Images someone attaches in Slack go to the agent with their message, as
-# files in its Möbius chat. Other kinds of file are named, not passed on.
+# Files someone attaches in Slack go to the agent with their message, as
+# files in its Möbius chat: images it looks at, and documents it opens from
+# the chat's uploads (a confined chat can read those too). Other kinds of
+# file are named, not passed on.
 IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+_OOXML = b"PK\x03\x04"  # Word, Excel and PowerPoint files are zip archives
+# Each document type, with how its bytes start (None: plain text).
+DOCUMENT_TYPES = {
+  "application/pdf": b"%PDF",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": _OOXML,
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": _OOXML,
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": _OOXML,
+  "text/csv": None,
+  "text/tab-separated-values": None,
+  "text/plain": None,
+  "text/markdown": None,
+  "application/json": None,
+}
 MAX_IMAGES_PER_MESSAGE = 5
-MAX_IMAGE_BYTES = 20 * 2**20
+MAX_FILES_PER_MESSAGE = 10
+MAX_INCOMING_BYTES = 20 * 2**20
 SLACK_FILES_HOST = "files.slack.com"
 
 
@@ -261,21 +278,48 @@ def needs_lookup(item: dict) -> bool:
   return not item.get("url")
 
 
-def images_to_fetch(files) -> tuple[list, list[str]]:
-  """Pick the attached images to pass on, and name every file that isn't,
-  with why, so the agent can tell the sender."""
+def is_image(mimetype: str) -> bool:
+  return mimetype in IMAGE_TYPES
+
+
+def files_to_fetch(files) -> tuple[list, list[str]]:
+  """Pick the attached images and documents to pass on, and name every file
+  that isn't, with why, so the agent can tell the sender."""
   chosen, skipped = [], []
   for item in files:
     name = item.get("name") or "file"
-    if item.get("mimetype") not in IMAGE_TYPES:
-      skipped.append(f"{name} (only images are passed on)")
-    elif (item.get("size") or 0) > MAX_IMAGE_BYTES:
-      skipped.append(f"{name} (over {MAX_IMAGE_BYTES // 2**20} MB)")
-    elif len(chosen) >= MAX_IMAGES_PER_MESSAGE:
+    mimetype = item.get("mimetype")
+    if not is_image(mimetype) and mimetype not in DOCUMENT_TYPES:
+      skipped.append(f"{name} (this kind of file isn't passed on)")
+    elif (item.get("size") or 0) > MAX_INCOMING_BYTES:
+      skipped.append(f"{name} (over {MAX_INCOMING_BYTES // 2**20} MB)")
+    elif len(chosen) >= MAX_FILES_PER_MESSAGE:
+      skipped.append(f"{name} (only {MAX_FILES_PER_MESSAGE} files a message)")
+    elif is_image(mimetype) and sum(is_image(c["mimetype"]) for c in chosen) >= MAX_IMAGES_PER_MESSAGE:
       skipped.append(f"{name} (only {MAX_IMAGES_PER_MESSAGE} images a message)")
     else:
       chosen.append(item)
   return chosen, skipped
+
+
+def untitled(chosen: list) -> str:
+  """A chat title for a message with no text, by what came attached."""
+  if not chosen:
+    return "Slack request"
+  return "Slack: image" if all(is_image(c["mimetype"]) for c in chosen) else "Slack: file"
+
+
+def download_is(mimetype: str, served: str, payload: bytes) -> bool:
+  """Whether what Slack served is really the file it described, and not its
+  sign-in page (what it answers when the app lacks files:read)."""
+  if is_image(mimetype):
+    return served in IMAGE_TYPES
+  if mimetype not in DOCUMENT_TYPES or served == "text/html":
+    return False
+  if payload[:64].lstrip().lower().startswith((b"<!doctype html", b"<html")):
+    return False
+  start = DOCUMENT_TYPES[mimetype]
+  return start is None or payload.startswith(start)
 
 
 def slack_file_path(url: str) -> str | None:
@@ -292,14 +336,23 @@ def slack_file_path(url: str) -> str | None:
   return parts.path + (f"?{parts.query}" if parts.query else "")
 
 
-def image_note(attached: int, skipped: list[str]) -> str:
-  """What the agent is told about the files that came with a message."""
+def file_note(attached: list[str], skipped: list[str]) -> str:
+  """What the agent is told about the files that came with a message, given
+  the content types of those attached to it."""
   note = ""
+  images = sum(map(is_image, attached))
+  documents = len(attached) - images
   if attached:
-    which = "an image" if attached == 1 else f"{attached} images"
+    which = " and ".join(part for part in (
+      "an image" if images == 1 else f"{images} images" if images else "",
+      "a document" if documents == 1 else f"{documents} documents" if documents else "") if part)
     note += (f"\n\n(They attached {which} in Slack; "
-             f"{'it is' if attached == 1 else 'they are'} attached to this message. "
-             "Look at the attached file before answering.)")
+             f"{'it is' if len(attached) == 1 else 'they are'} attached to this message.")
+    if documents:
+      note += (" Open each document from its path in the file list at the end of this "
+               "message (Word, Excel and PowerPoint files are zip archives of XML; "
+               "pdftotext reads a PDF).")
+    note += f" Look at the attached {'file' if len(attached) == 1 else 'files'} before answering.)"
   if skipped:
     note += ("\n\n(Attached in Slack but not passed on to you: " + "; ".join(skipped)
              + ". Tell them if it matters for the answer.)")

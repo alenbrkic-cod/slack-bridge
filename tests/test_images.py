@@ -1,4 +1,4 @@
-"""Images people send the bot reach the agent as files attached to their message.
+"""Images and documents people send the bot reach the agent as files attached to their message.
 
 Run: python3 -m pytest -q tests  (from the app folder)
 """
@@ -13,6 +13,7 @@ import bridge_core as core  # noqa: E402
 from test_bridge import BOT, FakeApi, ev, fast, settle  # noqa: E402,F401
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+PDF = b"%PDF-1.7\n" + b"0" * 32
 URL = "https://files.slack.com/files-pri/T1-F1/download/shot.png"
 
 
@@ -47,11 +48,11 @@ class ImageApi(FakeApi):
       return {"ok": True, "file": (self.files_info or {})[params["file"]]}
     return super().slack(method, params, **kw)
 
-  def slack_file(self, path):
+  def slack_file(self, path, mimetype):
     self.downloads.append(path)
     if self.download_denied:
       raise bridge.VaultDenied("the owner hasn't allowed the bot token to download Slack files yet")
-    return "image/png", PNG
+    return (mimetype if mimetype in core.DOCUMENT_TYPES else "image/png"), PNG
 
   def upload_to_chat(self, chat_id, image):
     self.uploads.append((chat_id, image["name"]))
@@ -93,14 +94,21 @@ def test_slack_events_carry_their_files():
                           "size": len(PNG), "url": URL}
 
 
-def test_only_images_within_the_limits_are_fetched_and_the_rest_are_named():
+def test_images_and_documents_within_the_limits_are_fetched_and_the_rest_are_named():
   files = [image(fid=f"F{i}", name=f"{i}.png") for i in range(6)]
   files += [{"id": "FP", "name": "notes.pdf", "mimetype": "application/pdf", "size": 9},
-            {"id": "FB", "name": "huge.jpg", "mimetype": "image/jpeg", "size": core.MAX_IMAGE_BYTES + 1}]
-  chosen, skipped = core.images_to_fetch(files)
-  assert [c["name"] for c in chosen] == ["0.png", "1.png", "2.png", "3.png", "4.png"]
-  assert skipped == ["5.png (only 5 images a message)", "notes.pdf (only images are passed on)",
+            {"id": "FZ", "name": "build.zip", "mimetype": "application/zip", "size": 9},
+            {"id": "FB", "name": "huge.jpg", "mimetype": "image/jpeg", "size": core.MAX_INCOMING_BYTES + 1}]
+  chosen, skipped = core.files_to_fetch(files)
+  assert [c["name"] for c in chosen] == ["0.png", "1.png", "2.png", "3.png", "4.png", "notes.pdf"]
+  assert skipped == ["5.png (only 5 images a message)", "build.zip (this kind of file isn't passed on)",
                      "huge.jpg (over 20 MB)"]
+
+
+def test_at_most_ten_files_a_message_are_passed_on():
+  files = [{"id": f"F{i}", "name": f"{i}.csv", "mimetype": "text/csv", "size": 9} for i in range(11)]
+  chosen, skipped = core.files_to_fetch(files)
+  assert len(chosen) == 10 and skipped == ["10.csv (only 10 files a message)"]
 
 
 def test_the_bot_token_only_goes_to_slacks_private_file_host():
@@ -166,7 +174,7 @@ def test_an_image_slack_wont_hand_over_is_named_and_the_text_still_goes(tmp_path
   assert path.endswith("/messages") and api.uploads == [] and "attachments" not in body
   assert "shot.png (couldn't download it: the owner hasn't allowed" in body["content"]
   assert "They attached" not in body["content"]
-  assert b.state.data["activity"][-1]["outcome"] == "image not passed on"
+  assert b.state.data["activity"][-1]["outcome"] == "file not passed on"
 
 
 # What Slack documents for a Slack Connect file in a file_share event: an id
@@ -187,13 +195,13 @@ def test_a_slack_connect_file_is_looked_up_before_it_is_chosen(tmp_path):
 
 def test_a_slack_connect_file_gets_the_limits_of_what_it_really_is(tmp_path):
   api, b = make(tmp_path)
-  api.files_info = {"F1": {"id": "F1", "name": "notes.pdf", "mimetype": "application/pdf", "size": 9},
+  api.files_info = {"F1": {"id": "F1", "name": "build.zip", "mimetype": "application/zip", "size": 9},
                     "F2": image(fid="F2", name="huge.jpg", mimetype="image/jpeg",
-                                size=core.MAX_IMAGE_BYTES + 1)}
+                                size=core.MAX_INCOMING_BYTES + 1)}
   dm(api, b, files=(CHECK_FILE_INFO, {**CHECK_FILE_INFO, "id": "F2"}))
   assert api.downloads == []
   [(_, body)] = api.sent()
-  assert "notes.pdf (only images are passed on)" in body["content"]
+  assert "build.zip (this kind of file isn't passed on)" in body["content"]
   assert "huge.jpg (over 20 MB)" in body["content"]
 
 
@@ -210,7 +218,7 @@ def test_a_broken_download_is_named_and_the_text_still_goes(tmp_path):
   import http.client
   api, b = make(tmp_path)
 
-  def truncated(path):
+  def truncated(path, mimetype):
     raise http.client.IncompleteRead(b"partial", 1000)  # not an OSError
   api.slack_file = truncated
   dm(api, b)
@@ -272,13 +280,15 @@ def test_upload_to_chat_sends_one_image_through_the_chat_session(monkeypatch):
   assert b'name="files"; filename="sh_ot.png"' in seen["raw"] and PNG in seen["raw"]
 
 
-def test_slack_file_refuses_anything_but_an_image(monkeypatch):
+def test_slack_file_refuses_anything_but_the_file_slack_described(monkeypatch):
   api = bridge.Mobius("http://m", "app-token", "7")
   answers = iter([
     (200, {"Content-Type": "image/png"}, PNG),
     (200, {"Content-Type": "text/html; charset=utf-8"}, b"<html>sign in</html>"),
     (403, {"X-Vault-Denied": "1"}, b"{}"),
     (302, {"X-Vault-Location": "https://slack.com/signin"}, b""),
+    (200, {"Content-Type": "application/octet-stream"}, PDF),
+    (200, {"Content-Type": "text/plain"}, b"<!DOCTYPE html><title>sign in</title>"),
   ])
   paths = []
 
@@ -286,20 +296,80 @@ def test_slack_file_refuses_anything_but_an_image(monkeypatch):
     paths.append(path)
     return next(answers)
   monkeypatch.setattr(api, "request", request)
-  assert api.slack_file("/files-pri/a") == ("image/png", PNG)
+  assert api.slack_file("/files-pri/a", "image/png") == ("image/png", PNG)
   assert paths == ["/api/keys/use/slack-bot-token/files.slack.com/files-pri/a"]
   try:
-    api.slack_file("/files-pri/a")
+    api.slack_file("/files-pri/a", "image/png")
     raise AssertionError("an HTML page was taken for an image")
   except bridge.SlackError as exc:
     assert "files:read" in str(exc)
   try:
-    api.slack_file("/files-pri/a")
+    api.slack_file("/files-pri/a", "image/png")
     raise AssertionError("a vault refusal was ignored")
   except bridge.VaultDenied:
     pass
   try:
-    api.slack_file("/files-pri/a")
+    api.slack_file("/files-pri/a", "image/png")
     raise AssertionError("a redirect was taken for the file")
   except bridge.SlackError as exc:
     assert "files:read" in str(exc)
+  # A document keeps the type Slack described, however its download is served.
+  assert api.slack_file("/files-pri/a", "application/pdf") == ("application/pdf", PDF)
+  try:
+    api.slack_file("/files-pri/a", "text/csv")
+    raise AssertionError("a sign-in page was taken for a CSV")
+  except bridge.SlackError as exc:
+    assert "files:read" in str(exc)
+
+
+def test_a_download_must_be_the_kind_of_file_slack_described():
+  xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  assert core.download_is(xlsx, "application/octet-stream", b"PK\x03\x04rest")
+  assert not core.download_is(xlsx, "application/octet-stream", b"not a zip")
+  assert core.download_is("application/pdf", "application/pdf", PDF)
+  assert not core.download_is("application/pdf", "application/pdf", b"<html>sign in</html>")
+  assert core.download_is("text/csv", "text/csv", b"a,b\n1,2\n")
+  assert not core.download_is("text/csv", "text/html", b"a,b\n1,2\n")
+  assert not core.download_is("text/csv", "text/csv", b"  <HTML><body>sign in")
+  assert not core.download_is("application/zip", "application/zip", b"PK\x03\x04")
+  assert not core.download_is("image/png", "text/html", PNG)
+
+
+def document(fid="FD", name="report.pdf", mimetype="application/pdf"):
+  return {"id": fid, "name": name, "mimetype": mimetype, "size": len(PDF),
+          "url_private_download": f"https://files.slack.com/files-pri/T1-{fid}/download/{name}"}
+
+
+def test_a_document_is_attached_and_the_agent_is_told_where_to_open_it(tmp_path):
+  api, b = make(tmp_path)
+  dm(api, b, text="summarise this", files=(document(),))
+  assert api.downloads == ["/files-pri/T1-FD/download/report.pdf"]
+  [(path, body)] = api.sent()
+  assert body["attachments"] == [{"name": "report.pdf", "size": len(PNG), "mime_type": "application/pdf"}]
+  assert "They attached a document in Slack; it is attached" in body["content"]
+  assert "from its path in the file list" in body["content"]
+
+
+def test_images_and_documents_together_are_both_named(tmp_path):
+  api, b = make(tmp_path)
+  dm(api, b, files=(image(), document(), document(fid="FX", name="q4.xlsx",
+                    mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")))
+  [(_, body)] = api.sent()
+  assert [a["name"] for a in body["attachments"]] == ["shot.png", "report.pdf", "q4.xlsx"]
+  assert "They attached an image and 2 documents in Slack; they are attached" in body["content"]
+
+
+def test_a_document_alone_starts_a_chat_titled_as_a_file(tmp_path):
+  api, b = make(tmp_path)
+  dm(api, b, text="", files=(document(),))
+  created = [b_ for m, p, b_ in api.mobius if p == "/api/app-chats"][0]
+  assert created["title"] == "Slack: file"
+
+
+def test_a_limited_chat_gets_documents_too(tmp_path):
+  api, b = make(tmp_path)
+  api.access = {"allowed": [{"id": "UANA", "name": "Ana", "level": core.LIMITED}], "blocked": []}
+  dm(api, b, files=(document(),))
+  created = [b_ for m, p, b_ in api.mobius if p == "/api/app-chats"][0]
+  assert created["agent_access"] == core.LIMITED_ACCESS
+  assert [name for _, name in api.uploads] == ["report.pdf"]
