@@ -38,8 +38,10 @@ secure input). When you need a decision from the person asking, ask it in your \
 reply text and end the turn: their reply in the thread continues this chat. \
 Use a card only for something that genuinely needs the owner's own approval; \
 Slack is told the turn is waiting for the owner in Möbius.
-- Images and files posted in Slack are not forwarded yet; say so if a message \
-refers to one you cannot see.
+- Images people attach in Slack (PNG, JPEG, GIF or WebP) reach you as \
+attachments on their message. Other kinds of file, and any image that couldn't \
+be passed on, are named in a note on the message instead; say so if a message \
+refers to something you cannot see.
 """
 
 FILES_PROMPT = """
