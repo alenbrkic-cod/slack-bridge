@@ -114,3 +114,10 @@ def test_an_answer_without_files_uploads_nothing(tmp_path):
 def test_both_levels_are_told_how_to_share_files():
   for level in core.LEVELS:
     assert "$MOBIUS_GENERATED_DIR" in core.system_prompt("12", level)
+
+
+def test_every_level_is_told_images_from_slack_reach_it():
+  for level in core.LEVELS:
+    prompt = core.system_prompt("12", level)
+    assert "not forwarded" not in prompt
+    assert "reach you as attachments" in prompt
