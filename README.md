@@ -115,6 +115,33 @@ A Slack thread gets one chat per level. When someone's level changes, or
 people with different levels write in the same thread, each level continues in
 its own chat, so a Limited chat never sees a Full chat's history.
 
+## Approve and Decline in Slack
+
+- **Suggestions.** When a Full chat offers to do something that changes
+  things outside the chat (create a ticket, send a message, open a pull
+  request, deploy…), the agent suggests it instead of doing it. The bot posts
+  the action in the thread with **Approve** and **Decline** buttons. Approve
+  sends that exact action back to the chat, which does it and answers in the
+  thread. Decline tells the chat not to. A suggestion expires after 7 days.
+- **Tickets for action items.** When a message to a Full chat, or its thread,
+  holds something that could be an action item (a task, a bug, a follow-up, a
+  deadline), the agent suggests a Kanban ticket for it, even unasked. In
+  channels the bot reads along in, it suggests tickets for clear action items
+  too, at most 3 per look and 10 a day per channel, in that message's thread.
+  Approving one starts a separate full-access chat that creates the card and
+  answers in the thread; declining does nothing.
+- **Ask-first requests** are posted in their thread with the same buttons, as
+  well as under **Waiting for your OK** in the window. Whichever is used first
+  decides it.
+
+Only people you gave **Full** access can press them. They could ask the agent
+for the same thing themselves, so this gives them nothing new. Anyone else who
+presses one gets a note only they can see, and nothing happens. Each press is
+checked against who has access at that moment. Once a card is decided, its
+buttons are replaced by the outcome and who decided it.
+
+This needs **Interactivity** turned on in your Slack app (see **Setup**).
+
 ## Scheduled posts
 
 Anyone allowed can ask the bot for a recurring post ("every weekday at 9, post
@@ -147,7 +174,8 @@ owner gave full access, work on any Möbius.
 
 1. In your Slack app: turn on Socket Mode, create an app-level token with
    `connections:write`, add the bot scopes and events listed in the app window,
-   turn on the App Home Messages tab, and reinstall the app.
+   turn on the App Home Messages tab, turn on Interactivity (no request URL
+   is needed with Socket Mode), and reinstall the app.
 2. Open Slack Bridge in Möbius and tap **Add Slack tokens**. Paste the bot token
    (`xoxb-…`) and the app-level token (`xapp-…`) into the key vault prompts.
    The app itself never sees them.
