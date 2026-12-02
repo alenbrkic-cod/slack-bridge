@@ -751,7 +751,7 @@ class Bridge:
         title = (f"Slack: {text}" if text else core.untitled(chosen))[:80]
         body = {
           "scope": key, "scope_label": label, "title": title,
-          "system_prompt": core.system_prompt(self.api.app_id, level), "owner_visible": True,
+          "system_prompt": core.conversation_prompt(self.api.app_id, level), "owner_visible": True,
         }
         if chosen:
           # Files need the chat to exist first, so it is created empty and
@@ -1325,7 +1325,7 @@ class Bridge:
           await self.run_approved(item)
         elif verdict == "decline":
           await self.post(item["channel"], item["thread_ts"],
-                          "The Möbius owner didn't approve that request, so it wasn't done.")
+                          f"{core.decider(item)} didn't approve that request, so it wasn't done.")
         else:
           await self.post(item["channel"], item["thread_ts"],
                           "The request for the Möbius owner expired without an answer, so it wasn't done. "
@@ -1336,7 +1336,7 @@ class Bridge:
         if verdict == "approve":
           try:
             await self.post(item["channel"], item["thread_ts"],
-                            "The Möbius owner approved it, but Möbius couldn't start the task. "
+                            f"{core.decider(item)} approved it, but Möbius couldn't start the task. "
                             "The owner can see what went wrong in Slack Bridge; ask again later.")
           except SlackError:
             pass
@@ -1370,10 +1370,10 @@ class Bridge:
     }
     self.state.save()
     await self.post(item["channel"], item["thread_ts"],
-                    "✅ The Möbius owner approved it. Working on it now with full access.")
+                    f"✅ {core.decider(item)} approved it. Working on it now with full access.")
     self.watch(key)
 
-  async def run_ticket(self, item: dict, by: str, uid: str) -> None:
+  async def run_ticket(self, item: dict, by: str, uid: str, cid: str) -> None:
     """Start the full-access chat that creates an approved read-along ticket
     and follow its answer into the thread the ticket came from."""
     key = item["scope"]
@@ -1382,7 +1382,7 @@ class Bridge:
       "scope": key, "scope_label": f"{item.get('where') or 'Slack'} · ticket approved by {by}"[:120],
       "title": f"Ticket: {' '.join(item['action'].split())}"[:80],
       "system_prompt": core.system_prompt(self.api.app_id, core.FULL) + core.TICKET_PROMPT,
-      "owner_visible": True, "content": core.approved_ticket(item, by, uid), "cid": str(uuid.uuid4()),
+      "owner_visible": True, "content": core.approved_ticket(item, by, uid), "cid": cid,
     }, core.FULL)
     chat_id = started.get("chat_id")
     if not chat_id:
@@ -1412,12 +1412,17 @@ class Bridge:
       suggestions[item["id"]] = item
       self.state.log(where=item["where"], chat_id=item["chat_id"], outcome="suggested",
                      detail=item["action"][:200])
-    if len(suggestions) > core.SUGGESTIONS_KEEP:
-      for sid in sorted(suggestions, key=lambda k: suggestions[k].get("asked_at", 0))[:len(suggestions) - core.SUGGESTIONS_KEEP]:
-        suggestions.pop(sid)
+    self.prune_suggestions()
     if made:
       self.state.save()
     return cleaned, made
+
+  def prune_suggestions(self) -> None:
+    """Keep only the newest suggestions, whichever path made them."""
+    suggestions = self.state.data["suggestions"]
+    if len(suggestions) > core.SUGGESTIONS_KEEP:
+      for sid in sorted(suggestions, key=lambda k: suggestions[k].get("asked_at", 0))[:len(suggestions) - core.SUGGESTIONS_KEEP]:
+        suggestions.pop(sid)
 
   async def post_cards(self, thread: dict, cards) -> None:
     """Post each pending decision in its thread with the owner's buttons."""
@@ -1467,7 +1472,12 @@ class Bridge:
     if access is None:
       await self.tell(click, CHECK_FAILED)
       return
-    user = await self.user(click.user)
+    try:
+      user = await self.user(click.user)
+    except Exception as exc:  # noqa: BLE001 - the presser hears why nothing happened
+      self.state.log(user=click.user, outcome="button check failed", detail=str(exc)[:200])
+      await self.tell(click, CHECK_FAILED)
+      return
     by = core.display_name(user)
     if not core.can_decide(user, access, self.team_id):
       self.state.log(user=click.user, name=by, outcome="button refused", detail="no full access")
@@ -1497,14 +1507,20 @@ class Bridge:
     if item.get("status") != "pending":
       await self.tell(click, f"This suggestion was already {item.get('status')}.")
       return
+    # One message id per suggestion and verdict, kept with it: pressing again
+    # after a hand-off whose answer was lost resends the same id, and Möbius
+    # takes a repeated id as the message it already has, so the action can't
+    # run twice. Approve and Decline differ, so a Decline is never swallowed.
+    item.setdefault("cid", uuid.uuid4().hex)
+    cid = f"{item['cid']}-{click.verdict}"
     item.update(status="approved" if click.verdict == "approve" else "declined",
                 decided_at=int(time.time()), decided_by=by)
     self.state.save()  # decided once, even if what follows fails
     try:
       if not item.get("fresh"):
-        await self.continue_thread(item["scope"], core.suggestion_verdict(item, click.verdict, by, uid))
+        await self.continue_thread(item["scope"], core.suggestion_verdict(item, click.verdict, by, uid), cid)
       elif click.verdict == "approve":
-        await self.run_ticket(item, by, uid)
+        await self.run_ticket(item, by, uid, cid)
     except Exception as exc:  # noqa: BLE001 - undo, so the owner can press again
       item.update(status="pending", decided_at=None, decided_by=None)
       self.state.save()
@@ -1524,12 +1540,17 @@ class Bridge:
     if item.get("status") != "pending":
       await self.tell(click, f"This request was already {item.get('status')}.")
       return
+    if core.approval_expired(item, time.time()):
+      await self.tell(click, "This request expired without an answer, so it can't be decided now.")
+      await self.settle_approvals()  # marks it expired and closes the card
+      return
     item.update(slack_decision=click.verdict, decided_by=by)
     self.state.save()
     await self.settle_approvals()
 
-  async def continue_thread(self, scope: str, content: str) -> None:
-    """Send the bridge's own message into a thread's chat and follow its answer."""
+  async def continue_thread(self, scope: str, content: str, cid: str) -> None:
+    """Send the bridge's own message into a thread's chat and follow its
+    answer. ``cid`` stays the same for every attempt at the same message."""
     thread = self.state.threads.get(scope)
     if not thread:
       raise RuntimeError("that thread's chat is gone")
@@ -1537,7 +1558,7 @@ class Bridge:
     async with lock:
       since = int(time.time() * 1000) - 1000
       await asyncio.to_thread(self.api.json, "POST", f"/api/chats/{thread['chat_id']}/messages",
-                              {"content": content, "cid": str(uuid.uuid4())})
+                              {"content": content, "cid": cid})
       if not thread.get("watching"):
         thread["since"] = since
         thread["watch_started"] = time.time()
@@ -1917,6 +1938,7 @@ class Bridge:
       posted += 1
       self.state.log(where=where, outcome="suggested", detail=item["action"][:200])
     if posted:
+      self.prune_suggestions()
       self.state.save()
     return posted
 

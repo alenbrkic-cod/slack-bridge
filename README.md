@@ -133,7 +133,8 @@ its own chat, so a Limited chat never sees a Full chat's history.
   answers in the thread; declining does nothing.
 - **Ask-first requests** are posted in their thread with the same buttons, as
   well as under **Waiting for your OK** in the window. Whichever is used first
-  decides it.
+  decides it. The thread, and the chat that carries it out, say who approved
+  it. A request expires after 24 hours and can't be decided after that.
 
 Only people you gave **Full** access can press them. They could ask the agent
 for the same thing themselves, so this gives them nothing new. Anyone else who

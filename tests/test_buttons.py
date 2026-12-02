@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bridge  # noqa: E402
 import bridge_core as core  # noqa: E402
 from test_bridge import BOT, ev, fast, make, settle  # noqa: E402,F401
 from test_ask import ANA, ask_block, bridge_with  # noqa: E402
@@ -84,9 +85,15 @@ def suggested(tmp_path):
 # The rules -------------------------------------------------------------------------
 
 def test_only_full_chats_are_told_how_to_suggest():
-  assert "mobius-suggest" in core.system_prompt("7", core.FULL)
-  assert "mobius-suggest" not in core.system_prompt("7", core.LIMITED)
-  assert "mobius-suggest" not in core.system_prompt("7", core.ASK)
+  assert "mobius-suggest" in core.conversation_prompt("7", core.FULL)
+  assert "mobius-suggest" not in core.conversation_prompt("7", core.LIMITED)
+  assert "mobius-suggest" not in core.conversation_prompt("7", core.ASK)
+
+
+def test_chats_that_carry_out_an_approval_are_not_told_to_suggest():
+  # run_approved and run_ticket build on system_prompt(FULL): they do the one
+  # approved thing, never suggest more or ask for another ticket.
+  assert "mobius-suggest" not in core.system_prompt("7", core.FULL)
 
 
 def test_a_suggestion_block_leaves_the_reply_and_becomes_a_pending_suggestion():
@@ -191,6 +198,55 @@ def test_a_press_on_some_other_message_is_refused(tmp_path):
   assert list(b.state.data["suggestions"].values())[0]["status"] == "pending"
 
 
+def test_pressing_again_after_a_lost_answer_resends_the_same_message_id(tmp_path):
+  api, b = suggested(tmp_path)
+  [card] = cards(api)
+  real, lost = api.json, []
+
+  def accept_then_lose_the_answer(method, path, body=None):
+    out = real(method, path, body)     # Möbius took the message ...
+    if path.endswith("/messages") and not lost:
+      lost.append(1)
+      raise TimeoutError("timed out")  # ... but its answer never came back
+    return out
+  api.json = accept_then_lose_the_answer
+  asyncio.run(b.on_click(click(card)))
+  assert "press again" in calls(api, "chat.postEphemeral")[0]["text"]
+  asyncio.run(b.on_click(click(card, user="UANA")))
+  sent = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
+  assert len(sent) == 2 and sent[0]["cid"] == sent[1]["cid"]   # Möbius keeps one
+  assert list(b.state.data["suggestions"].values())[0]["status"] == "approved"
+
+
+def test_a_decline_after_a_lost_approve_is_its_own_message(tmp_path):
+  api, b = suggested(tmp_path)
+  [card] = cards(api)
+  real = api.json
+
+  def lose(method, path, body=None):
+    real(method, path, body)
+    if path.endswith("/messages"):
+      raise TimeoutError("timed out")
+    return {}
+  api.json = lose
+  asyncio.run(b.on_click(click(card)))
+  api.json = real
+  asyncio.run(b.on_click(click(card, verdict="decline")))
+  approve, decline = [body["cid"] for m, p, body in api.mobius
+                      if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
+  assert approve != decline
+
+
+def test_if_the_presser_cannot_be_looked_up_they_are_told(tmp_path):
+  api, b = suggested(tmp_path)
+  [card] = cards(api)
+  b._users.clear()
+  del api.users["UADA"]
+  asyncio.run(b.on_click(click(card)))
+  assert calls(api, "chat.postEphemeral")[0]["text"] == bridge.CHECK_FAILED
+  assert list(b.state.data["suggestions"].values())[0]["status"] == "pending"
+
+
 def test_if_the_chat_cannot_take_it_the_button_can_be_pressed_again(tmp_path):
   api, b = suggested(tmp_path)
   [card] = cards(api)
@@ -228,8 +284,31 @@ def test_someone_with_full_access_can_approve_an_ask_first_request_from_slack(tm
   assert item["status"] == "approved" and item["decided_by"] == "Ada"
   starts = [body for m, p, body in api.mobius if p == "/api/app-chats/start"]
   assert len(starts) == 2 and starts[1]["scope"] == f"approved:{item['id']}"
+  assert "approved by Ada in Slack" in starts[1]["content"]
+  assert "mobius-suggest" not in starts[1]["system_prompt"]
+  assert "✅ Ada approved it." in json.dumps(calls(api, "chat.postMessage"), ensure_ascii=False)
   [update] = calls(api, "chat.update")
   assert "Approved by Ada" in json.dumps(update["blocks"])
+
+
+def test_an_expired_ask_first_request_cannot_be_approved_from_slack(tmp_path):
+  api, b = bridge_with(tmp_path, {})
+  with_ts(api)
+  api.users.update(USERS)
+  api.access = {"allowed": [ANA, ADA], "blocked": []}
+
+  async def flow():
+    await b.on_event(ev(type="app_mention", user="UANA", text=f"<@{BOT}> add me", ts="5.0", channel="CDEV"))
+    api.answer("chat-1", ask_block())
+    await settle(b)
+  asyncio.run(flow())
+  [card] = cards(api)
+  [item] = b.state.data["approvals"].values()
+  item["asked_at"] -= core.APPROVAL_EXPIRE_SECONDS + 60
+  asyncio.run(b.on_click(click(card)))
+  assert "expired" in calls(api, "chat.postEphemeral")[0]["text"]
+  assert item["status"] == "expired"
+  assert len([1 for m, p, _ in api.mobius if p == "/api/app-chats/start"]) == 1   # only the asker's chat
 
 
 def test_a_request_decided_in_the_window_closes_its_slack_card(tmp_path):
@@ -252,8 +331,8 @@ def test_a_request_decided_in_the_window_closes_its_slack_card(tmp_path):
 # Tickets from reading along --------------------------------------------------------
 
 def test_full_chats_are_told_to_suggest_tickets_for_action_items():
-  assert "action item" in core.system_prompt("7", core.FULL)
-  assert "Kanban ticket" in core.system_prompt("7", core.FULL)
+  assert "action item" in core.conversation_prompt("7", core.FULL)
+  assert "Kanban ticket" in core.conversation_prompt("7", core.FULL)
 
 
 def read_along_ticket(tmp_path):
@@ -286,6 +365,7 @@ def test_approving_a_read_along_ticket_starts_one_full_chat_that_creates_it(tmp_
   assert "Create a Kanban ticket" in started[0]["content"] and "pressed Approve" in started[0]["content"]
   assert "login is flaky" in started[0]["content"] and "Ben" in started[0]["content"]
   assert core.TICKET_PROMPT in started[0]["system_prompt"]
+  assert "mobius-suggest" not in started[0]["system_prompt"]
   assert "Created “Fix login”" in json.dumps(calls(api, "chat.postMessage")[-1], ensure_ascii=False)
   [item] = b.state.data["suggestions"].values()
   assert item["status"] == "approved"
@@ -299,3 +379,12 @@ def test_declining_a_read_along_ticket_starts_nothing(tmp_path):
   [item] = b.state.data["suggestions"].values()
   assert item["status"] == "declined"
   assert "Declined by Ada" in json.dumps(calls(api, "chat.update")[0]["blocks"])
+
+
+def test_read_along_tickets_keep_only_the_newest_suggestions(tmp_path, monkeypatch):
+  monkeypatch.setattr(core, "SUGGESTIONS_KEEP", 2)
+  api, b = read_along_ticket(tmp_path)
+  for n in range(3):
+    asyncio.run(b.suggest_tickets("CDEV", "#dev", [{"reply_to": f"9{n}.5", "title": f"T{n}", "details": ""}],
+                                  [{"ts": f"9{n}.5", "user": "UBEN", "text": "x"}]))
+  assert len(b.state.data["suggestions"]) == 2
