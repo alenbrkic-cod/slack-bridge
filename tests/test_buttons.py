@@ -171,9 +171,8 @@ def test_approving_sends_the_action_to_the_chat_once_and_follows_the_answer(tmp_
     api.answer("chat-1", "Created the ticket: TEAM-42.", mid="a2")
     await settle(b)
   asyncio.run(flow())
-  [sent] = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
-  assert "pressed Approve" in sent["content"] and "Create a Kanban ticket" in sent["content"]
-  assert "UADA" in sent["content"] and "full access" in sent["content"]
+  [sent] = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "in Slack by" in body["content"]]
+  assert sent["content"].startswith("Approved in Slack by Ada:\n\nCreate a Kanban ticket")
   [update] = calls(api, "chat.update")
   assert update["ts"] == card["_ts"] and "Approved by Ada" in json.dumps(update["blocks"])
   assert not any(b_["type"] == "actions" for b_ in update["blocks"])
@@ -185,8 +184,9 @@ def test_declining_tells_the_chat_not_to_do_it(tmp_path):
   api, b = suggested(tmp_path)
   [card] = cards(api)
   asyncio.run(b.on_click(click(card, verdict="decline")))
-  [sent] = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
-  assert "pressed Decline" in sent["content"] and "Don't do it" in sent["content"]
+  [sent] = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "in Slack by" in body["content"]]
+  assert sent["content"].startswith("Declined in Slack by Ada:\n\n")
+  assert "Declined: don't do it" in core.conversation_prompt("7", core.FULL)
   assert list(b.state.data["suggestions"].values())[0]["status"] == "declined"
 
 
@@ -213,7 +213,7 @@ def test_pressing_again_after_a_lost_answer_resends_the_same_message_id(tmp_path
   asyncio.run(b.on_click(click(card)))
   assert "press again" in calls(api, "chat.postEphemeral")[0]["text"]
   asyncio.run(b.on_click(click(card, user="UANA")))
-  sent = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
+  sent = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "in Slack by" in body["content"]]
   assert len(sent) == 2 and sent[0]["cid"] == sent[1]["cid"]   # Möbius keeps one
   assert list(b.state.data["suggestions"].values())[0]["status"] == "approved"
 
@@ -241,8 +241,8 @@ def test_after_a_lost_approve_a_press_can_only_repeat_approve(tmp_path):
   [item] = b.state.data["suggestions"].values()
   assert item["status"] == "pending"
   asyncio.run(b.on_click(click(card)))
-  sent = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
-  assert len(sent) == 2 and all("pressed Approve" in s_["content"] for s_ in sent)
+  sent = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "in Slack by" in body["content"]]
+  assert len(sent) == 2 and all(s_["content"].startswith("Approved in Slack by") for s_ in sent)
   assert item["status"] == "approved"
 
 
@@ -388,7 +388,7 @@ def test_approving_a_read_along_ticket_starts_one_full_chat_that_creates_it(tmp_
   asyncio.run(flow())
   started = [body for m, p, body in api.mobius if p == "/api/app-chats/start"]
   assert len(started) == 1
-  assert "Create a Kanban ticket" in started[0]["content"] and "pressed Approve" in started[0]["content"]
+  assert started[0]["content"].startswith("Approved in Slack by Ada:\n\nCreate a Kanban ticket")
   assert "login is flaky" in started[0]["content"] and "Ben" in started[0]["content"]
   assert core.TICKET_PROMPT in started[0]["system_prompt"]
   assert "mobius-suggest" not in started[0]["system_prompt"]

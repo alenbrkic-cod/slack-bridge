@@ -129,10 +129,11 @@ goal, names, links and limits.", "why": "One short sentence."}
 ```
 
 The bridge posts each one in the thread with Approve and Decline buttons that \
-only people with full access can press. Approve comes back to this chat as a message \
-from the bridge naming that exact action: then do exactly that and say in the \
-thread what you did. Decline comes back the same way: don't do it, and answer \
-in one short sentence at most. At most 3 per reply; only suggest what you can \
+only people with full access can press. A press comes back to this chat as \
+"Approved in Slack by <name>:" or "Declined in Slack by <name>:" followed by \
+that exact action. Approved: do exactly that, nothing more, and say in the \
+thread what you did. Declined: don't do it, and answer in one short sentence \
+at most. At most 3 per reply; only suggest what you can \
 carry out in this chat. When the person asking already told you plainly to do \
 it, just do it instead. Prefer a suggestion to a Möbius approval card, which \
 nobody in Slack can see. The bridge removes the block from your reply and \
@@ -1286,9 +1287,8 @@ thread.
 """
 
 
-def approved_ticket(item: dict, by: str, uid: str) -> str:
-  return (f"From Slack Bridge: {by} (Slack user {uid}, full access) pressed Approve on "
-          f"this suggestion in Slack. Do exactly this now, and nothing more:\n\n{item['action']}")
+def approved_ticket(item: dict, by: str) -> str:
+  return f"Approved in Slack by {by}:\n\n{item['action']}"
 
 
 # Ask-first approvals -------------------------------------------------------------
@@ -1501,11 +1501,8 @@ def parse_click(payload: dict) -> Click | None:
                channel=channel, message_ts=ts, thread_ts=message.get("thread_ts") or "")
 
 
-def suggestion_verdict(item: dict, verdict: str, by: str, uid: str) -> str:
-  """What the chat that suggested an action is told when someone answers."""
-  head = (f"From Slack Bridge: {by} (Slack user {uid}, full access) pressed "
-          f"{'Approve' if verdict == 'approve' else 'Decline'} on your suggestion in Slack.")
-  if verdict == "approve":
-    return f"{head} Do exactly this now, and nothing more:\n\n{item['action']}"
-  return (f"{head} Don't do it:\n\n{item['action']}\n\n"
-          "Answer in one short sentence at most.")
+def suggestion_verdict(item: dict, verdict: str, by: str) -> str:
+  """What the chat that suggested an action is told when someone answers; what
+  each answer means is in its standing instructions."""
+  word = "Approved" if verdict == "approve" else "Declined"
+  return f"{word} in Slack by {by}:\n\n{item['action']}"
