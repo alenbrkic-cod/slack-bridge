@@ -1318,7 +1318,9 @@ class Bridge:
       self.state.save()  # decided once, even if what follows fails
       person = item.get("person") or {}
       self.state.log(user=person.get("id"), name=person.get("name"), where=item.get("where"),
-                     outcome=f"owner {item['status']}", detail=item["task"][:200])
+                     outcome=(f"{item['status']} by {item['decided_by']}" if item.get("slack_decision")
+                              and item.get("decided_by") else f"owner {item['status']}"),
+                     detail=item["task"][:200])
       await self.close_card(core.APPROVAL, item)
       try:
         if verdict == "approve":
@@ -1373,11 +1375,11 @@ class Bridge:
                     f"✅ {core.decider(item)} approved it. Working on it now with full access.")
     self.watch(key)
 
-  async def run_ticket(self, item: dict, by: str, uid: str, cid: str) -> None:
+  async def run_ticket(self, item: dict, by: str, uid: str, cid: str, since: int) -> None:
     """Start the full-access chat that creates an approved read-along ticket
-    and follow its answer into the thread the ticket came from."""
+    and follow its answer, from ``since`` (its first try), into the thread
+    the ticket came from."""
     key = item["scope"]
-    since = int(time.time() * 1000) - 1000
     started = await self.start_chat({
       "scope": key, "scope_label": f"{item.get('where') or 'Slack'} · ticket approved by {by}"[:120],
       "title": f"Ticket: {' '.join(item['action'].split())}"[:80],
@@ -1507,20 +1509,28 @@ class Bridge:
     if item.get("status") != "pending":
       await self.tell(click, f"This suggestion was already {item.get('status')}.")
       return
-    # One message id per suggestion and verdict, kept with it: pressing again
-    # after a hand-off whose answer was lost resends the same id, and Möbius
-    # takes a repeated id as the message it already has, so the action can't
-    # run twice. Approve and Decline differ, so a Decline is never swallowed.
-    item.setdefault("cid", uuid.uuid4().hex)
-    cid = f"{item['cid']}-{click.verdict}"
+    # The first hand-off is kept with the suggestion: its choice, its message
+    # id and when it was sent. If its answer was lost, it may still have
+    # reached the chat, so a press again can only repeat that choice; it
+    # resends the same id, which Möbius takes as the message it already has,
+    # and follows the chat's answer from the first send, so neither the action
+    # nor its answer is lost or doubled.
+    first = item.setdefault("handoff", {"verdict": click.verdict, "cid": uuid.uuid4().hex,
+                                        "since": int(time.time() * 1000) - 1000})
+    if first["verdict"] != click.verdict:
+      tried = "Approve" if first["verdict"] == "approve" else "Decline"
+      await self.tell(click, f"{tried} was pressed first and may already have reached Möbius, "
+                             f"so it can't be changed. Press {tried} again to finish passing it on.")
+      return
     item.update(status="approved" if click.verdict == "approve" else "declined",
                 decided_at=int(time.time()), decided_by=by)
     self.state.save()  # decided once, even if what follows fails
     try:
       if not item.get("fresh"):
-        await self.continue_thread(item["scope"], core.suggestion_verdict(item, click.verdict, by, uid), cid)
+        await self.continue_thread(item["scope"], core.suggestion_verdict(item, click.verdict, by, uid),
+                                   first["cid"], first["since"])
       elif click.verdict == "approve":
-        await self.run_ticket(item, by, uid, cid)
+        await self.run_ticket(item, by, uid, first["cid"], first["since"])
     except Exception as exc:  # noqa: BLE001 - undo, so the owner can press again
       item.update(status="pending", decided_at=None, decided_by=None)
       self.state.save()
@@ -1528,7 +1538,7 @@ class Bridge:
       await self.tell(click, "Möbius couldn't pass that on right now. Please press again shortly.")
       return
     self.state.log(user=click.user, name=by, where=item.get("where"), chat_id=item.get("chat_id"),
-                   outcome=f"owner {item['status']}", detail=item["action"][:200])
+                   outcome=f"{item['status']} by {by}", detail=item["action"][:200])
     self.state.save()
     await self.close_card(core.SUGGESTION, item)
 
@@ -1548,15 +1558,15 @@ class Bridge:
     self.state.save()
     await self.settle_approvals()
 
-  async def continue_thread(self, scope: str, content: str, cid: str) -> None:
+  async def continue_thread(self, scope: str, content: str, cid: str, since: int) -> None:
     """Send the bridge's own message into a thread's chat and follow its
-    answer. ``cid`` stays the same for every attempt at the same message."""
+    answer. ``cid`` and ``since`` (when it was first sent) stay the same for
+    every attempt at the same message."""
     thread = self.state.threads.get(scope)
     if not thread:
       raise RuntimeError("that thread's chat is gone")
     lock = self.locks.setdefault(scope, asyncio.Lock())
     async with lock:
-      since = int(time.time() * 1000) - 1000
       await asyncio.to_thread(self.api.json, "POST", f"/api/chats/{thread['chat_id']}/messages",
                               {"content": content, "cid": cid})
       if not thread.get("watching"):

@@ -218,23 +218,49 @@ def test_pressing_again_after_a_lost_answer_resends_the_same_message_id(tmp_path
   assert list(b.state.data["suggestions"].values())[0]["status"] == "approved"
 
 
-def test_a_decline_after_a_lost_approve_is_its_own_message(tmp_path):
+def lose_first_answer(api):
+  """Möbius takes the first message but its answer never comes back."""
+  real, lost = api.json, []
+
+  def json_(method, path, body=None):
+    out = real(method, path, body)
+    if path.endswith("/messages") and not lost:
+      lost.append(1)
+      raise TimeoutError("timed out")
+    return out
+  api.json = json_
+
+
+def test_after_a_lost_approve_a_press_can_only_repeat_approve(tmp_path):
   api, b = suggested(tmp_path)
   [card] = cards(api)
-  real = api.json
-
-  def lose(method, path, body=None):
-    real(method, path, body)
-    if path.endswith("/messages"):
-      raise TimeoutError("timed out")
-    return {}
-  api.json = lose
+  lose_first_answer(api)
   asyncio.run(b.on_click(click(card)))
-  api.json = real
   asyncio.run(b.on_click(click(card, verdict="decline")))
-  approve, decline = [body["cid"] for m, p, body in api.mobius
-                      if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
-  assert approve != decline
+  assert "Approve was pressed first" in calls(api, "chat.postEphemeral")[-1]["text"]
+  [item] = b.state.data["suggestions"].values()
+  assert item["status"] == "pending"
+  asyncio.run(b.on_click(click(card)))
+  sent = [body for m, p, body in api.mobius if p == "/api/chats/chat-1/messages" and "Slack Bridge" in body["content"]]
+  assert len(sent) == 2 and all("pressed Approve" in s_["content"] for s_ in sent)
+  assert item["status"] == "approved"
+
+
+def test_an_answer_given_before_the_press_again_still_reaches_the_thread(tmp_path):
+  api, b = suggested(tmp_path)
+  [card] = cards(api)
+  lose_first_answer(api)
+  asyncio.run(b.on_click(click(card)))
+  [item] = b.state.data["suggestions"].values()
+  item["handoff"]["since"] -= 60_000                 # the first press was a minute ago ...
+  api.answer("chat-1", "Created the ticket: TEAM-7.", mid="a2")
+  api.chats["chat-1"]["messages"][-1]["ts"] = str(int(item["handoff"]["since"]) + 30_000)  # ... answered since
+
+  async def flow():
+    await b.on_click(click(card))
+    await settle(b)
+  asyncio.run(flow())
+  assert "Created the ticket: TEAM-7." in json.dumps(calls(api, "chat.postMessage")[-1])
 
 
 def test_if_the_presser_cannot_be_looked_up_they_are_told(tmp_path):
