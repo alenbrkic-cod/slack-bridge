@@ -432,12 +432,6 @@ def blocked_ids(access: dict | None) -> set[str]:
   return _ids((access or {}).get("blocked"))
 
 
-def workspace_open(access: dict | None) -> bool:
-  """Whether the owner lets every member of the bot's own workspace in at
-  Limited without asking. Off unless the owner turned it on."""
-  return (access or {}).get("workspace") == LIMITED
-
-
 def own_member(user: dict, team: str) -> bool:
   """A full member of the bot's own workspace: not someone from another
   organisation reaching it through a shared (Slack Connect) channel."""
@@ -458,9 +452,10 @@ def level_of(access: dict | None, uid: str) -> str:
 
 
 def decide_access(user: dict, access: dict | None, requested: bool, team: str = "") -> Access:
-  """People the owner allowed get their level. With workspace access on, any
-  other member of the bot's own workspace gets Limited; otherwise, anyone else
-  who tries becomes a request. Blocked people, guests and bots never get in.
+  """People the owner allowed get their level. Any other member of the bot's
+  own workspace gets Limited without asking; anyone else (someone from another
+  organisation) who tries becomes a request. Blocked people, guests and bots
+  never get in.
 
   Where the bot was invited does not matter (any workspace member can invite
   an installed app), so the owner's decisions are the only control.
@@ -474,7 +469,7 @@ def decide_access(user: dict, access: dict | None, requested: bool, team: str = 
     return Access(True, level=level_of(access, uid))
   if uid in blocked_ids(access):
     return Access(False, REFUSED_BLOCKED)
-  if workspace_open(access) and own_member(user, team):
+  if own_member(user, team):
     return Access(True, level=LIMITED, member=True)
   if requested:
     return Access(False, REFUSED_WAITING, request=True)

@@ -65,25 +65,26 @@ their locked-down environment that chat's outbox as its only writable folder.
 
 ## Who can use it
 
-Only people the owner has allowed. Anyone else who @mentions or DMs the bot
-becomes an **access request** in the app window, and the owner gets one push
-notification per new person. The bot doesn't reply to them. Their message just
-gets a ⏳ reaction. The owner taps **Allow** or **Block**:
+Every full member of the bot's own Slack workspace, plus anyone the owner
+allows by name. Anyone else (someone from another organisation reaching the bot
+through a shared channel) who @mentions or DMs the bot becomes an **access
+request** in the app window, and the owner gets one push notification per new
+person. The bot doesn't reply to them. Their message just gets a ⏳ reaction.
+The owner taps **Allow** or **Block**:
 
 - Allowed people get a direct message from the bot saying they now have access,
   and can then use it from any channel or by DM, until blocked.
 - Blocked people get no reply and create no new requests, until allowed. The ⏳
   is removed.
-- Guests and other bots are always ignored. Until the owner allows someone,
-  nobody is answered, the owner included: try the bot once and allow yourself.
+- Guests and other bots are always ignored.
 
-**Everyone in the workspace** (a switch above the list, off unless turned on)
-lets every full member of the bot's own Slack workspace use it at **Limited**
-without asking, and with no notification. They appear under "Using it as
-workspace members", where the owner can raise someone to Full or block them.
-Guests, bots, blocked people and people from other organisations reaching the
-bot through a shared channel still need the owner's Allow. Turning the switch on
-also lets in colleagues already waiting, and they get the access message.
+**Everyone in the workspace** can use the bot: every full member of the bot's
+own Slack workspace gets **Limited** without asking, and with no notification.
+They appear under "Using it as workspace members", where the owner can raise
+someone to Full or block them. Guests, bots, blocked people and people from
+other organisations reaching the bot through a shared channel still need the
+owner's Allow. Colleagues who were still waiting from before are let in and get
+the access message.
 
 The owner's decisions, not channel membership, are the control: on
 standard Slack plans any workspace member can invite an installed app to their

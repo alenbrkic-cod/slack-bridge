@@ -398,7 +398,7 @@ class Bridge:
   async def record_member(self, user: dict, where: str) -> None:
     """Note a workspace member who used the bot through workspace access, so
     the owner can see them and raise them to Full or block them. Quiet: no
-    notification, since the owner already chose to let members in."""
+    notification, since every member is let in at Limited."""
     members = self.state.data.setdefault("members", {})
     who = core.person(user)
     now = int(time.time())
@@ -428,11 +428,10 @@ class Bridge:
     if decisions is None:
       return
     allowed, blocked = core.allowed_ids(decisions), core.blocked_ids(decisions)
-    if core.workspace_open(decisions):
-      # Turning workspace access on answers everyone still waiting who is a
-      # member of this workspace: they are let in at Limited and told so.
-      allowed = allowed | {uid for uid in open_ids if uid not in blocked
-                           and self.team_id and requests[uid].get("team_id") == self.team_id}
+    # Members of this workspace are let in at Limited, so any of them still
+    # waiting from before is let in and told so.
+    allowed = allowed | {uid for uid in open_ids if uid not in blocked
+                         and self.team_id and requests[uid].get("team_id") == self.team_id}
     changed = False
     for uid in open_ids:
       if uid not in allowed and uid not in blocked:

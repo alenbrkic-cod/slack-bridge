@@ -443,13 +443,13 @@ export default function App({ token }) {
         <section className="sb-card">
           <h2>Who can use it</h2>
           <p className="sb-sub" style={{ marginBottom: 12 }}>
-            <b>By default</b>, everyone who can use the bot gets web research and pull-request
+            <b>By default</b>, every member of your Slack workspace can use the bot and gets web research and pull-request
             reviews through Review Bot, and nothing else: Möbius keeps their chats away from your
             files, apps, chats, keys and settings. Raise people below: <b>Ask first</b> lets them ask
             you to approve a specific task, which then runs once with full access. <b>Full</b> runs
             as you, with full access to this Möbius. Tap a raised level again to put someone back
-            to the default. Anyone else who tries the bot shows up here as a request; their
-            message just shows ⏳ until you decide.
+            to the default. Guests are always ignored. Someone from another organisation who
+            tries the bot shows up here as a request; their message just shows ⏳ until you decide.
           </p>
           <People state={people} />
         </section>

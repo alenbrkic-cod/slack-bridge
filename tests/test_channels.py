@@ -15,7 +15,7 @@ import bridge_core as core  # noqa: E402
 from test_bridge import BOT, MEMBER, ev, fast, make, settle  # noqa: E402,F401
 
 ANA = {"id": "UANA", "name": "Ana Kovač", "level": "full"}
-BEN = {"id": "UBEN", "team_id": "T1", "profile": {"display_name": "ben", "real_name": "Ben"}}
+BEN = {"id": "UBEN", "team_id": "T9", "profile": {"display_name": "ben", "real_name": "Ben"}}   # another organisation: needs the owner's Allow
 
 
 def starts(api):
@@ -278,7 +278,7 @@ def test_top_level_messages_are_read_from_history_since_switch_on_by_people_with
   on = time.time() - 600
   history = [said(f"{on - 60:.6f}", text="before switch-on"),
              said(f"{on + 10:.6f}"),
-             said(f"{on + 20:.6f}", user="UBEN"),                      # no access (workspace off)
+             said(f"{on + 20:.6f}", user="UBEN"),                      # no access (another organisation)
              said(f"{on + 30:.6f}", text=f"<@{BOT}> help"),            # its own chat already
              said(f"{on + 40:.6f}", bot_id="B9", user=""),             # a bot
              said(f"{on + 50:.6f}", subtype="channel_join")]
