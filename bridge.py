@@ -166,11 +166,11 @@ class Mobius:
     return payload
 
   def upload_to_chat(self, chat_id: str, image: dict) -> dict:
-    """Save one image as an upload in one of this app's chats, through the
+    """Save one file as an upload in one of this app's chats, through the
     same participant session, and return what Möbius recorded for it.
 
-    One image per request: Möbius refuses any request body over 64 MiB, and
-    a message's images together can be larger than that."""
+    One file per request: Möbius refuses any request body over 64 MiB, and
+    a message's files together can be larger than that."""
     session, instance = self._session(chat_id)
     boundary = f"slackbridge{uuid.uuid4().hex}"
     name = image["name"].replace('"', "_").replace("\r", "_").replace("\n", "_")
@@ -186,9 +186,9 @@ class Mobius:
       raise RuntimeError(f"POST uploads -> {status}: {payload[:200]!r}")
     return json.loads(payload)[0]
 
-  def slack_file(self, path: str) -> tuple[str, bytes]:
-    """One private Slack file, with the bot token added by the vault.
-    Returns its content type and bytes."""
+  def slack_file(self, path: str, mimetype: str) -> tuple[str, bytes]:
+    """One private Slack file of the type Slack described, with the bot
+    token added by the vault. Returns its content type and bytes."""
     status, headers, payload = self.request(
       "GET", f"/api/keys/use/{BOT_KEY}/{core.SLACK_FILES_HOST}{path}", timeout=120)
     lower = {k.lower(): v for k, v in headers.items()}
@@ -202,11 +202,13 @@ class Mobius:
     if status != 200:
       raise SlackError(f"Slack answered HTTP {status}")
     ctype = (lower.get("content-type") or "").split(";")[0].strip().lower()
-    if ctype not in core.IMAGE_TYPES:
+    if not core.download_is(mimetype, ctype, payload):
       raise no_scope
-    if len(payload) > core.MAX_IMAGE_BYTES:
-      raise SlackError(f"over {core.MAX_IMAGE_BYTES // 2**20} MB")
-    return ctype, payload
+    if len(payload) > core.MAX_INCOMING_BYTES:
+      raise SlackError(f"over {core.MAX_INCOMING_BYTES // 2**20} MB")
+    # An image keeps the type Slack served it as; a document, the one Slack
+    # described (its download is often served as a generic binary).
+    return (ctype if core.is_image(mimetype) else mimetype), payload
 
   def upload_bytes(self, url: str, data: bytes) -> None:
     """Send a file's bytes to the one-time upload address Slack issued.
@@ -621,12 +623,12 @@ class Bridge:
     reason = str(exc).removeprefix("files.info: ") or type(exc).__name__
     if reason == "missing_scope":
       reason = "the app needs the files:read scope"
-    self.state.log(user=msg.user, where=where, outcome="image not passed on",
+    self.state.log(user=msg.user, where=where, outcome="file not passed on",
                    detail=f"{name}: {why}: {reason[:150]}")
     return f"{name} ({why}: {reason[:120]})"
 
-  async def choose_images(self, msg: core.Incoming, where: str) -> tuple[list, list[str]]:
-    """The images a message carries that can be passed on, and every file
+  async def choose_files(self, msg: core.Incoming, where: str) -> tuple[list, list[str]]:
+    """The images and documents a message carries that can be passed on, and every file
     that can't, named with why. Nothing is downloaded yet.
 
     A file Slack sent without details (Slack Connect's check_file_info) is
@@ -641,28 +643,28 @@ class Bridge:
           skipped.append(self._not_passed_on(msg, where, item["name"], "couldn't look it up", exc))
           continue
       files.append(item)
-    chosen, refused = core.images_to_fetch(files)
+    chosen, refused = core.files_to_fetch(files)
     return chosen, skipped + refused
 
   async def attach(self, chat_id: str, chosen: list, msg: core.Incoming,
                    where: str) -> tuple[list, list[str]]:
-    """Download each chosen image from Slack and save it into the chat, one
+    """Download each chosen file from Slack and save it into the chat, one
     at a time. Returns the message's attachments and, named with why, any
-    image that didn't make it: one image failing never loses the message."""
+    file that didn't make it: one file failing never loses the message."""
     attachments, failed = [], []
     for item in chosen:
       try:
         path = core.slack_file_path(item["url"])
         if path is None:
           raise SlackError("Slack gave an unexpected file address")
-        mime, data = await asyncio.to_thread(self.api.slack_file, path)
+        mime, data = await asyncio.to_thread(self.api.slack_file, path, item["mimetype"])
       except Exception as exc:  # noqa: BLE001 - e.g. a truncated transfer (IncompleteRead)
         failed.append(self._not_passed_on(msg, where, item["name"], "couldn't download it", exc))
         continue
       try:
         saved = await asyncio.to_thread(
           self.api.upload_to_chat, chat_id, {"name": item["name"], "mime_type": mime, "data": data})
-      except Exception as exc:  # noqa: BLE001 - the text still goes, the image is named
+      except Exception as exc:  # noqa: BLE001 - the text still goes, the file is named
         self._not_passed_on(msg, where, item["name"], "upload", exc)
         failed.append(f"{item['name']} (Möbius couldn't save it)")
         continue
@@ -728,14 +730,14 @@ class Bridge:
     thread = self.state.threads.get(key)
     background = await self.background(msg, where, level, decisions) if thread is None else ""
 
-    def compose(attached: int, problems: list[str]) -> str:
+    def compose(attached: list[str], problems: list[str]) -> str:
       # The sender's words, then what came attached, then the channel context.
-      return (content + core.image_note(attached, problems)
+      return (content + core.file_note(attached, problems)
               + (f"\n\n{background}" if background else ""))
 
     async def send(chat_id: str) -> None:
       attachments, failed = await self.attach(chat_id, chosen, msg, where)
-      payload = {"content": compose(len(attachments), skipped + failed), "cid": cid}
+      payload = {"content": compose([a["mime_type"] for a in attachments], skipped + failed), "cid": cid}
       if attachments:
         payload["attachments"] = attachments
       await asyncio.to_thread(self.api.json, "POST", f"/api/chats/{chat_id}/messages", payload)
@@ -743,10 +745,10 @@ class Bridge:
     since = int(time.time() * 1000) - 1000
     cid = str(uuid.uuid4())
     try:
-      chosen, skipped = await self.choose_images(msg, where) if msg.files else ([], [])
+      chosen, skipped = await self.choose_files(msg, where) if msg.files else ([], [])
       if thread is None:
         label = f"{where} · {core.display_name(user)}"[:120]
-        title = (f"Slack: {text}" if text else "Slack: image" if chosen else "Slack request")[:80]
+        title = (f"Slack: {text}" if text else core.untitled(chosen))[:80]
         body = {
           "scope": key, "scope_label": label, "title": title,
           "system_prompt": core.system_prompt(self.api.app_id, level), "owner_visible": True,
@@ -759,7 +761,7 @@ class Bridge:
           # turn that can't run.
           chat_id = await self.create_chat(body, core.start_access(level).get("agent_access"))
         else:
-          started = await self.start_chat({**body, "content": compose(0, skipped), "cid": cid}, level)
+          started = await self.start_chat({**body, "content": compose([], skipped), "cid": cid}, level)
           chat_id = started.get("chat_id")
           if not chat_id:
             raise RuntimeError(f"no chat started: {started}")
