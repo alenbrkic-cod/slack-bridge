@@ -350,7 +350,7 @@ def test_a_document_is_attached_and_the_agent_is_told_where_to_open_it(tmp_path)
   assert "from its path in the file list" in core.system_prompt("12", core.FULL)
 
 
-def test_images_and_documents_together_are_both_named(tmp_path):
+def test_images_and_documents_together_are_all_attached(tmp_path):
   api, b = make(tmp_path)
   dm(api, b, files=(image(), document(), document(fid="FX", name="q4.xlsx",
                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")))
